@@ -31,12 +31,13 @@ public static class CollectionSync
         if (entry == 0 || !GameData.TryGetSpeciesByCreatureId(entry, out var species))
             return;
 
+        // The species alone proves nothing: Darnassus has ownerless owls of two pet species, and a
+        // city has other players' pets. Only the server's word counts, in the creature's owner
+        // fields or in the player's UNIT_FIELD_CRITTER.
         var player = state.CurrentPlayerGuid;
-        bool summonedByUs = update.UnitData.SummonedBy == player || update.UnitData.CreatedBy == player;
-        bool ownerMissing = (update.UnitData.SummonedBy == null || update.UnitData.SummonedBy.Value.IsEmpty())
-            && (update.UnitData.CreatedBy == null || update.UnitData.CreatedBy.Value.IsEmpty());
         bool ours = !player.IsEmpty()
-            && (summonedByUs || ownerMissing || !state.SummonedBattlePetGuid.IsEmpty());
+            && (update.UnitData.SummonedBy == player || update.UnitData.CreatedBy == player
+                || legacyGuid == state.SummonedCompanionLegacyGuid);
         if (!ours)
             return;
 
@@ -171,6 +172,30 @@ public static class CollectionSync
 
         SendToys(session);
         session.WorldClient.SendPacketToClient(AccountToyUpdate.FromSession(state));
+    }
+
+    /// <summary>
+    /// The 4.4.2 client counts an appearance as collected only by ActivePlayerData.Transmog, which a
+    /// 4.3.4 server has no collection for: every tooltip said "You haven't collected this
+    /// appearance", the worn items' too. The carried items' appearances are the collection. Before
+    /// the client has its player the create writes them; afterwards a change goes out as a Values
+    /// update at once.
+    /// </summary>
+    public static void RefreshCollectedAppearances(GlobalSessionData session)
+    {
+        if (ModernVersion.ExpansionVersion < 4)
+            return;
+        var state = session.GameState;
+        if (state.CurrentPlayerGuid.IsEmpty() || session.WorldClient == null)
+            return;
+        if (!state.RefreshCarriedAppearances() || !state.ClientHasPlayerObject)
+            return;
+
+        var updateData = new ObjectUpdate(state.CurrentPlayerGuid, UpdateTypeModern.Values, session);
+        updateData.EnsureActivePlayerData();
+        var updatePacket = new UpdateObject(state);
+        updatePacket.ObjectUpdates.Add(updateData);
+        session.WorldClient.SendPacketToClient(updatePacket);
     }
 
     static bool ToysMatch(uint[] left, uint[] right)

@@ -158,12 +158,6 @@ LOADER_TYPES: dict[str, dict[str, str]] = {
 LOADER_TYPES["ItemSparse2.csv"] = LOADER_TYPES["ItemSparse3.csv"]
 for _family in ("ItemSparse", "ItemEffect", "Item", "ItemAppearance"):
     LOADER_TYPES[f"{_family}4.csv"] = LOADER_TYPES[f"{_family}3.csv"]
-# LoadItemEffectHotfixes reads TriggerType as a byte where LoadItemEffect reads an sbyte, and 4.4.2
-# is the first export with a TriggerType of -1 in it.
-LOADER_TYPES["Hotfix/ItemEffect4.csv"] = {
-    "LegacySlotIndex": "byte", "TriggerType": "byte", "Charges": "short",
-    "SpellCategoryID": "short", "ChrSpecializationID": "short",
-}
 
 INT_WIDTHS = {"sbyte": (8, True), "byte": (8, False), "short": (16, True), "ushort": (16, False),
               "uint": (32, False), "ulong": (64, False)}
@@ -437,7 +431,8 @@ def build_taxi_path(build: str) -> tuple[list[str], list[list[str]]]:
 
 
 def build_map_difficulty(build: str) -> tuple[list[str], list[list[str]]]:
-    """The difficulties of each dungeon and raid, for SMSG_WORLD_SERVER_INFO.
+    """The difficulties of each dungeon and raid, for SMSG_WORLD_SERVER_INFO and the
+    calendar's raid resets.
 
     A native server sends a map's difficulty and its MaxPlayers, which is 0 / 0 on
     continents, battlegrounds and arenas. Only dungeons (InstanceType 1) and raids (2)
@@ -446,12 +441,31 @@ def build_map_difficulty(build: str) -> tuple[list[str], list[list[str]]]:
     """
     instances = {r["ID"] for r in read_csv(fetch_client_csv("Map", build))
                  if r["InstanceType"] in ("1", "2")}
-    header = ["MapId", "DifficultyId", "MaxPlayers"]
-    rows = [[r["MapID"], r["DifficultyID"], r["MaxPlayers"]]
+    # ResetInterval is the client's own period of a raid's reset: 1 a day, 2 a week, 3 three
+    # days (the 20-player raids), 4 five days (the 40-player Onyxia); the calendar's raid resets.
+    header = ["MapId", "DifficultyId", "MaxPlayers", "ResetInterval"]
+    rows = [[r["MapID"], r["DifficultyID"], r["MaxPlayers"], r["ResetInterval"]]
             for r in read_csv(fetch_client_csv("MapDifficulty", build))
             if r["MapID"] in instances and r["DifficultyID"] != "0"]
     rows.sort(key=lambda r: (int(r[0]), int(r[1])))
     return header, rows
+
+
+def build_cooldown_on_event_spells(build: str) -> tuple[list[str], list[list[str]]]:
+    """Spells whose cooldown starts on an event, not when they are cast.
+
+    Stealth and Prowl start theirs when the aura goes, a combat potion when combat ends:
+    the client holds the spell until the server's SMSG_COOLDOWN_EVENT. A spell carries it
+    itself (SpellMisc Attributes_0 COOLDOWN_ON_EVENT, 0x02000000) or through its category
+    (SpellCategory Flags COOLDOWN_STARTS_ON_EVENT, 0x04).
+    """
+    ids = {int(r["SpellID"]) for r in read_csv(fetch_client_csv("SpellMisc", build))
+           if r["DifficultyID"] == "0" and int(r["Attributes_0"]) & 0x02000000}
+    categories = {r["ID"] for r in read_csv(fetch_client_csv("SpellCategory", build))
+                  if int(r["Flags"]) & 0x04}
+    ids |= {int(r["SpellID"]) for r in read_csv(fetch_client_csv("SpellCategories", build))
+            if r["Category"] in categories}
+    return ["SpellId"], [[str(i)] for i in sorted(ids)]
 
 
 RECIPES: dict[str, Recipe] = {
@@ -497,13 +511,11 @@ RECIPES: dict[str, Recipe] = {
                  ("LocZ", "Loc_2"), "Flags", "Delay"],
         quote_all=True,
     ),
-    # Already a correct 3.4.3 export in the repo -- reuse it rather than re-deriving.
     "ItemEffect3.csv": Recipe(
-        local="Hotfix/ItemEffect3.csv",
+        source="ItemEffect",
         columns=["ID", "LegacySlotIndex", "TriggerType", "Charges", "CoolDownMSec",
                  "CategoryCoolDownMSec", "SpellCategoryID", "SpellID", "ChrSpecializationID",
                  "ParentItemID"],
-        note="copied from CSV/Hotfix/ItemEffect3.csv",
     ),
     # Same source LoadSpellXSpellVisualHotfixes reads, so the two agree regardless
     # of which of the two parallel loaders assigns SpellVisuals last.
@@ -569,6 +581,27 @@ def carry(relative: str, checks: Sequence[tuple[str, str, str]] = ()):
     return builder
 
 
+def build_gems_with_cataclysm(build: str) -> tuple[str, list[str]]:
+    """Gems3's rows carried over, then the gems Cataclysm added.
+
+    The enchantment column is the server's. A 3.3.5a server knows none of Cataclysm's, so the
+    carried rows are left as they are. A 4.3.4 server socketing a Cataclysm gem names it by the
+    enchantment the 4.4.2 client's GemProperties gives it (Brilliant Inferno Ruby, 52207: 3995 on
+    both); without these rows the gem was not shown.
+    """
+    header, body = carry("Gems3.csv", [("ItemId", "Item", "ID")])(build)
+    known = {next(csv.reader([line]))[0] for line in body}
+    enchant_of = {r["ID"]: r["Enchant_ID"] for r in read_csv(fetch_client_csv("GemProperties", build))}
+    added: dict[int, int] = {}
+    for row in read_csv(fetch_client_csv("ItemSparse", build)):
+        enchant = enchant_of.get(row["Gem_properties"], "0")
+        if enchant in ("", "0") or enchant in known:
+            continue
+        item = int(row["ID"])
+        added[int(enchant)] = min(added.get(int(enchant), item), item)
+    return header, body + [f"{enchant},{item}" for enchant, item in sorted(added.items())]
+
+
 # Hotfix/ files the loaders read as client data. The verbatim ones keep the committed header;
 # BattlePetSpecies, Mount and SpellVisualMissile are projections of one table.
 HOTFIX_EXPORTS: dict[str, Recipe] = {
@@ -577,7 +610,6 @@ HOTFIX_EXPORTS: dict[str, Recipe] = {
     "Toy": Recipe(source="Toy", columns=committed_header("Hotfix/Toy3.csv")),
     "SpellXSpellVisual": Recipe(source="SpellXSpellVisual",
                                 columns=committed_header("Hotfix/SpellXSpellVisual3.csv")),
-    "ItemEffect": Recipe(source="ItemEffect", columns=committed_header("Hotfix/ItemEffect3.csv")),
     "BattlePetSpecies": Recipe(
         source="BattlePetSpecies",
         columns=[("SpeciesId", "ID"), ("SummonSpellId", "SummonSpellID"), ("CreatureId", "CreatureID"),
@@ -612,8 +644,12 @@ RECIPES.update({
     "TaxiPath4.csv": RECIPES["TaxiPath3.csv"],
     "TaxiPathNode4.csv": RECIPES["TaxiPathNode3.csv"],
     "MapDifficulty4.csv": RECIPES["MapDifficulty3.csv"],
-    # The *3 recipes read these from committed 3.4.3 exports; for 4.4.2 they come from wago.
-    "ItemEffect4.csv": Recipe(source="ItemEffect", columns=RECIPES["ItemEffect3.csv"].columns),
+    "CooldownOnEventSpells4.csv": Recipe(
+        builder=build_cooldown_on_event_spells,
+        note="SpellMisc COOLDOWN_ON_EVENT + SpellCategory COOLDOWN_STARTS_ON_EVENT",
+    ),
+    "ItemEffect4.csv": RECIPES["ItemEffect3.csv"],
+    # The *3 recipe reads it from a committed 3.4.3 export; for 4.4.2 it comes from wago.
     "SpellVisuals4.csv": Recipe(
         source="SpellXSpellVisual",
         columns=[("SpellId", "SpellID"), ("SpellXSpellVisualId", "ID")],
@@ -630,7 +666,7 @@ RECIPES.update({
     "MeleeSpells4.csv": Recipe(builder=carry("MeleeSpells3.csv"), raw=True),
     "AutoRepeatSpells4.csv": Recipe(builder=carry("AutoRepeatSpells3.csv"), raw=True),
     "AreaTriggerProximity4.csv": Recipe(builder=carry("AreaTriggerProximity3.csv"), raw=True),
-    "Gems4.csv": Recipe(builder=carry("Gems3.csv", [("ItemId", "Item", "ID")]), raw=True),
+    "Gems4.csv": Recipe(builder=build_gems_with_cataclysm, raw=True),
     "AreaTriggerRemap4.csv": Recipe(
         builder=carry("AreaTriggerRemap3.csv", [("ModernId", "AreaTrigger", "ID")]), raw=True),
     "AuraSpellRemap4.csv": Recipe(
@@ -640,6 +676,13 @@ RECIPES.update({
     "WorldMapAreaIDToUiMapID4.csv": Recipe(
         builder=carry("WorldMapAreaIDToUiMapID3.csv", [("UiMapID", "UiMap", "ID")]), raw=True),
     "Hotfix/AreaTrigger4.csv": Recipe(builder=carry("Hotfix/AreaTrigger3.csv"), raw=True),
+    # 4.4.2 names a reputation by its faction id where legacy servers send the reputation list
+    # index, so SMSG_INITIALIZE_FACTIONS and SMSG_SET_FACTION_STANDING need the one from the other.
+    "FactionReputation4.csv": Recipe(
+        source="Faction",
+        columns=[("Id", "ID"), "ReputationIndex"],
+        where=lambda r: r["ReputationIndex"] not in ("", "-1"),
+    ),
 })
 
 

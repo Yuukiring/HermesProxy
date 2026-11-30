@@ -67,8 +67,8 @@
            Server.cs JsonSerializer for update check; BnetServices.ServiceManager.cs Assembly.GetTypes()
            + Activator.CreateInstance on request/response types; GameData.cs
            Type.GetFields/GetProperties for EstimateAvgBytesPerRow<T>.
-         Framework — Framework.Serialization.Json and Framework.Util.RandomHelper
-           use reflection over app types passed in by the caller.
+         Framework — Framework.Serialization.Json uses reflection over app types
+           passed in by the caller.
          Serilog — internal reflection paths flagged as IL2104 at assembly
            level; root so Serilog's configuration/enrichment surface stays intact. -->
   <ItemGroup>
@@ -111,6 +111,9 @@
     <!-- Source generator — emits the per-version opcode translation tables as literal arrays.
          Analyzer-only reference: the generator assembly is not shipped with HermesProxy. -->
     <ProjectReference Include="..\HermesProxy.SourceGen\HermesProxy.SourceGen.csproj"
+                      OutputItemType="Analyzer"
+                      ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\HermesProxy.Analyzers\HermesProxy.Analyzers.csproj"
                       OutputItemType="Analyzer"
                       ReferenceOutputAssembly="false" />
   </ItemGroup>

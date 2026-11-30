@@ -40,7 +40,7 @@ internal sealed class LegacyHandlerHarness
             new DiagnosticsOptions { PacketsLog = false },
             new ThrottlingOptions());
 
-        ClientWire = new SinkClientWire(recordClientPackets);
+        ClientWire = new SinkClientWire(recordClientPackets) { Session = Session };
         var toClient = new ClientOutbox(ClientWire);
         toClient.Attach(ConnectionType.Realm);
         toClient.Attach(ConnectionType.Instance);
@@ -81,6 +81,7 @@ internal sealed class LegacyHandlerHarness
     {
         var guid = AddKnownObject(legacyGuid, ObjectType.Player);
         Session.GameState.CurrentPlayerGuid = guid;
+        Session.GameState.ClientHasPlayerObject = true;
         return guid;
     }
 
@@ -89,9 +90,10 @@ internal sealed class LegacyHandlerHarness
     /// session executor do: a pooled read-mode packet, disposed after the handler, followed by the
     /// per-packet outbox tick.
     /// </summary>
-    public void Deliver(Opcode opcode, byte[] wire, Action<WorldPacket> handler)
+    /// <param name="receivedTime">The packet's receive time in ms; now when left out.</param>
+    public void Deliver(Opcode opcode, byte[] wire, Action<WorldPacket> handler, int? receivedTime = null)
     {
-        using (var packet = LegacyPacketBuilder.Receive(wire))
+        using (var packet = LegacyPacketBuilder.Receive(wire, receivedTime))
             handler(packet);
         Session.OnLegacyPacketHandled(opcode);
     }
@@ -109,6 +111,17 @@ internal sealed class SinkClientWire(bool record) : IClientWire
 {
     public List<SentClientPacket> Sent { get; } = [];
     public int Count { get; private set; }
+
+    /// <summary>The session whose state answers <see cref="AwaitedObject"/>, as in production.</summary>
+    public GlobalSessionData? Session { get; set; }
+
+    public WowGuid128 AwaitedObject =>
+        Session == null || Session.GameState.ClientHasPlayerObject ? default : Session.GameState.CurrentPlayerGuid;
+
+    public WowGuid128 AwaitedPet =>
+        Session == null || !ModernVersion.IsWotLKClassicOrLater || Session.GameState.ClientHasPetObject
+            ? default
+            : Session.GameState.CurrentPetGuid;
 
     public bool TryWrite(ConnectionType connection, ServerPacket packet)
     {
@@ -149,12 +162,12 @@ internal static class LegacyPacketBuilder
     }
 
     /// <summary>A received packet, in a pooled rental as <c>WorldClient.ReceiveLoop</c> leaves it.</summary>
-    public static WorldPacket Receive(byte[] wire)
+    public static WorldPacket Receive(byte[] wire, int? receivedTime = null)
     {
         byte[] rented = ArrayPool<byte>.Shared.Rent(wire.Length);
         wire.CopyTo(rented, 0);
         var packet = new WorldPacket(rented, wire.Length, isPooled: true);
-        packet.SetReceiveTime(Environment.TickCount);
+        packet.SetReceiveTime(receivedTime ?? Environment.TickCount);
         return packet;
     }
 

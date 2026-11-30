@@ -4,6 +4,7 @@ using Framework.Constants;
 using Framework.Logging;
 using HermesProxy.Enums;
 using HermesProxy.World;
+using HermesProxy.World.Client;
 using HermesProxy.World.Dispatch;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Objects;
@@ -73,7 +74,8 @@ public static class HotfixSystem
                     reply.Status = HotfixStatus.Valid;
                     GameData.WriteItemHotfix(item, reply.Data);
                 }
-                else if (!ctx.GetSession().GameState.RequestedItemHotfixes.Contains(id) &&
+                else if (WorldClient.LegacyHasItemQuery &&
+                          !ctx.GetSession().GameState.RequestedItemHotfixes.Contains(id) &&
                           ctx.GetSession().WorldClient != null && ctx.GetSession().WorldClient!.IsConnected())
                 {
                     //Log.PrintNet(LogType.Storage, LogNetDir.P2S, $"Item #{id} not cached, requesting server data...");
@@ -95,7 +97,8 @@ public static class HotfixSystem
                     reply.Status = HotfixStatus.Valid;
                     GameData.WriteItemSparseHotfix(item, reply.Data);
                 }
-                else if (!ctx.GetSession().GameState.RequestedItemSparseHotfixes.Contains(id) &&
+                else if (WorldClient.LegacyHasItemQuery &&
+                          !ctx.GetSession().GameState.RequestedItemSparseHotfixes.Contains(id) &&
                           ctx.GetSession().WorldClient != null && ctx.GetSession().WorldClient!.IsConnected())
                 {
                     ctx.GetSession().GameState.RequestedItemSparseHotfixes.Add(id);
@@ -113,7 +116,7 @@ public static class HotfixSystem
         }
     }
 
-    private static void FillBroadcastTextReply(DBReply reply, uint id)
+    internal static void FillBroadcastTextReply(DBReply reply, uint id)
     {
         BroadcastText? bct = GameData.GetBroadcastText(id);
         if (bct == null)
@@ -132,7 +135,12 @@ public static class HotfixSystem
         reply.Data.WriteUInt32(bct.Language);
         reply.Data.WriteUInt32(0); // ConditionId
         reply.Data.WriteUInt16(0); // EmotesId
-        reply.Data.WriteUInt8(0); // Flags
+        // A u16 from 4.4.1 on (a u8 before). Written as a u8 for the 4.4.2 client, every field after
+        // it came a byte early and the text's emote was read as part of a sound kit id.
+        if (ModernVersion.AddedInVersion(4, 4, 1))
+            reply.Data.WriteUInt16(0); // Flags
+        else
+            reply.Data.WriteUInt8(0); // Flags
         reply.Data.WriteUInt32(0); // ChatBubbleDurationMs
         if (ModernVersion.AddedInVersion(9, 2, 0, 1, 14, 1, 2, 5, 3))
             reply.Data.WriteUInt32(0); // VoiceOverPriorityID
@@ -207,7 +215,7 @@ public static class HotfixSystem
             HotfixRecord? record;
             if (GameData.Hotfixes.TryGetValue(id, out record))
             {
-                connect.Hotfixes.Add(record);
+                connect.Hotfixes.Add(GameData.HotfixForLocale(record, ctx.GetSession().Locale));
                 matched++;
             }
         }

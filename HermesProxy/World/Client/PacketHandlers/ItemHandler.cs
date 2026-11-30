@@ -183,7 +183,8 @@ public partial class WorldClient
     internal void HandleDurabilityDamageDeath(WorldPacket packet)
     {
         DurabilityDamageDeath death = new DurabilityDamageDeath();
-        death.Percent = 10;
+        // 4.3.4 DurabilityDamageDeath::Write carries the percentage; earlier servers send nothing.
+        death.Percent = IsCataLegacy ? packet.ReadUInt32() : 10;
         SendPacketToClient(death);
     }
     [HandlesSmsg(Opcode.SMSG_ITEM_COOLDOWN)]
@@ -193,24 +194,11 @@ public partial class WorldClient
         item.ItemGuid = packet.ReadGuid().To128(GetSession().GameState);
         item.SpellID = packet.ReadUInt32();
 
-        // The legacy packet carries no duration, so read it off the item template rather
-        // than asserting a flat 30s for every item. Slots were indexed by the legacy spell
-        // id when the item query was parsed. Keep the old constant as the last resort so a
-        // backend that does send this opcode still shows *some* sweep.
+        // The legacy packet carries no duration because it has only one: every core sends it
+        // from Player::ApplyEquipCooldown alone, for the 30 seconds an on-use spell is locked
+        // after its item is equipped. The item's own cooldown (Thunderbrew's Boot Flask, 30
+        // minutes) is not what the server holds, and the client refused a use the server takes.
         item.Cooldown = 30000;
-        uint cooldownItemId = GetSession().GameState.GetItemId(item.ItemGuid);
-        if (cooldownItemId != 0 && GameData.GetItemTemplate(cooldownItemId) is { } cooldownTemplate)
-        {
-            byte cooldownSlot = GameData.GetItemEffectSlot(cooldownItemId, item.SpellID);
-            if (cooldownSlot < cooldownTemplate.TriggeredSpellCooldowns.Length)
-            {
-                int ms = cooldownTemplate.TriggeredSpellCooldowns[cooldownSlot];
-                if (ms <= 0)
-                    ms = cooldownTemplate.TriggeredSpellCategoryCooldowns[cooldownSlot];
-                if (ms > 0)
-                    item.Cooldown = (uint)ms;
-            }
-        }
         SendPacketToClient(item);
     }
     [HandlesSmsg(Opcode.SMSG_SELL_RESPONSE)]
@@ -254,6 +242,15 @@ public partial class WorldClient
         enchant.DurationLeft = packet.ReadUInt32();
         enchant.OwnerGuid = packet.ReadGuid().To128(GetSession().GameState);
         SendPacketToClient(enchant);
+    }
+
+    [HandlesSmsg(Opcode.SMSG_ITEM_TIME_UPDATE)]
+    internal void HandleItemTimeUpdate(WorldPacket packet)
+    {
+        ItemTimeUpdate time = new();
+        time.ItemGuid = packet.ReadGuid().To128(GetSession().GameState);
+        time.DurationLeft = packet.ReadUInt32();
+        SendPacketToClient(time);
     }
 
     // The legacy packet is (owner, caster, item ENTRY, enchant id) — no item guid and no
@@ -369,5 +366,62 @@ public partial class WorldClient
             Enchantment = pending.EnchantId,
             EnchantSlot = 0,
         });
+    }
+
+    /// <summary>
+    /// What a refundable item cost and when it was bought (see <see cref="ItemRefund"/> for the
+    /// two legacy layouts).
+    /// </summary>
+    [HandlesSmsg(Opcode.SMSG_ITEM_REFUND_INFO_RESPONSE)]
+    internal void HandleItemRefundInfoResponse(WorldPacket packet)
+    {
+        if (ModernVersion.GetCurrentOpcode(Opcode.SMSG_SET_ITEM_PURCHASE_DATA) == 0)
+            return;
+
+        SetItemPurchaseData data = new();
+        if (IsCataLegacy)
+        {
+            ulong guid = ItemRefund.ReadInfoCata(packet, data.Contents, out _);
+            data.ItemGUID = new WowGuid64(guid).To128(GetSession().GameState);
+            // A 4.3.4 server sends the time the refund is still open. The client is sent the
+            // played time at the purchase, which is the item's own field, set by the server then.
+            data.PurchaseTime = GetSession().GameState.GetLegacyFieldValueUInt32(data.ItemGUID, ItemField.ITEM_FIELD_CREATE_PLAYED_TIME);
+        }
+        else
+        {
+            ulong guid = ItemRefund.ReadInfoWrath(packet, data.Contents, out uint purchaseTime);
+            data.ItemGUID = new WowGuid64(guid).To128(GetSession().GameState);
+            data.PurchaseTime = purchaseTime;
+        }
+        SendPacketToClient(data);
+    }
+
+    [HandlesSmsg(Opcode.SMSG_ITEM_PURCHASE_REFUND_RESULT)]
+    internal void HandleItemPurchaseRefundResult(WorldPacket packet)
+    {
+        if (ModernVersion.GetCurrentOpcode(Opcode.SMSG_ITEM_PURCHASE_REFUND_RESULT) == 0)
+            return;
+
+        ItemPurchaseContents contents = new();
+        ulong guid;
+        byte result;
+        bool refunded = IsCataLegacy
+            ? ItemRefund.ReadResultCata(packet, contents, out guid, out result)
+            : ItemRefund.ReadResultWrath(packet, contents, out guid, out result);
+
+        ItemPurchaseRefundResult refund = new();
+        refund.ItemGUID = new WowGuid64(guid).To128(GetSession().GameState);
+        refund.Result = result;
+        refund.Contents = refunded ? contents : null;
+        SendPacketToClient(refund);
+    }
+
+    // TrinityCore 4.3.4 ReforgeResult::Write: one bit, as on 4.4.2.
+    [HandlesSmsg(Opcode.SMSG_REFORGE_RESULT)]
+    internal void HandleReforgeResult(WorldPacket packet)
+    {
+        ReforgeResult result = new ReforgeResult();
+        result.Success = packet.HasBit();
+        SendPacketToClient(result);
     }
 }

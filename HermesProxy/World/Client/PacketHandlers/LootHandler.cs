@@ -20,6 +20,7 @@ public partial class WorldClient
         var state = GetSession().GameState;
         // Reset before anything else so a failed loot doesn't leak stale counters.
         state.RemainingLootSlots.Clear();
+        state.RemainingLootCurrencySlots.Clear();
         state.RemainingLootCoins = 0;
         state.ExpectingLootReleaseResponse = false;
         state.LootMoneyPreClaimed = false;
@@ -31,6 +32,15 @@ public partial class WorldClient
         if (loot.AcquireReason == LootType.None)
         {
             loot.FailureReason = (LootError)packet.ReadUInt8();
+            // The 3.4.3 and 4.4.2 clients say why from a response they did not acquire, as
+            // TrinityCore wotlk_classic and cata_classic send one. Dropped, a second Pick Pocket on
+            // the same target ("already pickpocketed") or a corpse someone else may loot answered
+            // nothing at all.
+            if (ModernVersion.IsWotLKClassicOrLater)
+            {
+                loot.Acquired = false;
+                SendPacketToClient(loot);
+            }
             return;
         }
         loot.LootMethod = state.GetCurrentLootMethod();
@@ -38,6 +48,10 @@ public partial class WorldClient
         loot.Coins = packet.ReadUInt32();
 
         var itemsCount = packet.ReadUInt8();
+        // 4.3.4 counts the currencies here too and lists them after the items (TrinityCore 4.3.4
+        // LootResponse::Write). Read as 3.3.5a, that count became the first item's slot and the
+        // loot window never opened.
+        byte currencyCount = IsCataLegacy ? packet.ReadUInt8() : (byte)0;
         for (var i = 0; i < itemsCount; ++i)
         {
             LootItemData lootItem = new();
@@ -51,6 +65,18 @@ public partial class WorldClient
             lootItem.UIType = uiType.CastEnum<LootSlotTypeModern>();
             loot.Items.Add(lootItem);
             state.RemainingLootSlots.Add(lootItem.LootListID);
+        }
+        // A currency slot counts from the same list as the items. Its amount is as the server
+        // stores it, in hundredths for the currencies the client keeps in hundredths.
+        for (var i = 0; i < currencyCount; ++i)
+        {
+            LootCurrency currency = new();
+            currency.LootListID = packet.ReadUInt8();
+            currency.CurrencyID = ModernCurrencyId(packet.ReadUInt32());
+            currency.Quantity = packet.ReadUInt32();
+            currency.UIType = (byte)LootSlotTypeModern.AllowLoot;
+            loot.Currencies.Add(currency);
+            state.RemainingLootCurrencySlots.Add(currency.LootListID);
         }
         state.RemainingLootCoins = loot.Coins;
         SendMasterLootListIfApplicable();
@@ -73,7 +99,7 @@ public partial class WorldClient
         // (c) the loot is genuinely drained.
         bool gateActive = ModernVersion.IsWotLKClassicOrLater;
         bool clientAsked = state.ExpectingLootReleaseResponse;
-        bool drained = state.RemainingLootSlots.Count == 0 && state.RemainingLootCoins == 0;
+        bool drained = state.LootDrained;
 
         // V3_4_3 client expects Owner = the looting player's own GUID (see TC's
         // Player::SendLootRelease in HermesProxy-WOTLK/tmp_certs/tc_player.cpp:8700-8705).
@@ -87,6 +113,7 @@ public partial class WorldClient
             state.LastMasterLootSentTarget = default;
             state.ExpectingLootReleaseResponse = false;
             state.RemainingLootSlots.Clear();
+            state.RemainingLootCurrencySlots.Clear();
             state.RemainingLootCoins = 0;
             state.LootMoneyPreClaimed = false;
         }
@@ -124,11 +151,37 @@ public partial class WorldClient
         SendPacketToClient(loot);
 
         if (ModernVersion.IsWotLKClassicOrLater
-            && state.RemainingLootSlots.Count == 0
-            && state.RemainingLootCoins == 0)
+            && state.LootDrained)
         {
             // Last item drained: synthesize the close that we will have suppressed (or
             // that the legacy server may still send) so the V3_4_3 UI auto-closes.
+            LootReleaseResponse synth = new();
+            synth.Owner = state.CurrentPlayerGuid;
+            synth.LootObj = state.LastLootTargetGuid.ToLootGuid();
+            SendPacketToClient(synth);
+            state.LastMasterLootSentTarget = default;
+        }
+    }
+
+    /// <summary>
+    /// TrinityCore 4.3.4 <c>SendNotifyCurrencyLootRemoved</c>: the slot of a currency taken out of
+    /// the loot. The 4.4.2 client has no packet of its own for that and clears a currency slot as
+    /// it clears an item's.
+    /// </summary>
+    [HandlesSmsg(Opcode.SMSG_CURRENCY_LOOT_REMOVED)]
+    internal void HandleCurrencyLootRemoved(WorldPacket packet)
+    {
+        var state = GetSession().GameState;
+        LootRemoved loot = new();
+        loot.Owner = state.LastLootTargetGuid.To128(state);
+        loot.LootObj = state.LastLootTargetGuid.ToLootGuid();
+        loot.LootListID = packet.ReadUInt8();
+        state.RemainingLootCurrencySlots.Remove(loot.LootListID);
+        SendPacketToClient(loot);
+
+        // The last of it: the close the client waits for, as for the last item.
+        if (state.LootDrained)
+        {
             LootReleaseResponse synth = new();
             synth.Owner = state.CurrentPlayerGuid;
             synth.LootObj = state.LastLootTargetGuid.ToLootGuid();
@@ -152,8 +205,7 @@ public partial class WorldClient
         // *before* the notify. Fire here once the session is fully drained.
         var state = GetSession().GameState;
         if (ModernVersion.IsWotLKClassicOrLater
-            && state.RemainingLootSlots.Count == 0
-            && state.RemainingLootCoins == 0)
+            && state.LootDrained)
         {
             LootReleaseResponse synth = new();
             synth.Owner = state.CurrentPlayerGuid;
@@ -204,7 +256,10 @@ public partial class WorldClient
 
         // Only this packet and SMSG_LOOT_ALL_PASSED carry the loot object on 3.3.5a; the
         // result packets send an empty guid. Remember it so they can be given the same one.
-        GetSession().GameState.LootRollObjects[loot.Item.LootListID] = loot.LootObj;
+        var rolls = GetSession().GameState.LootRolls;
+        long now = Environment.TickCount64;
+        rolls.RemoveAll(roll => roll.ExpiresAt <= now);
+        rolls.Add(new(loot.Item.LootListID, loot.Item.Loot.ItemID, loot.LootObj, now + 2L * loot.RollTime));
 
         SendPacketToClient(loot);
 
@@ -226,14 +281,26 @@ public partial class WorldClient
     /// Falls back to whatever the packet carried when the slot was never announced, which
     /// keeps behaviour unchanged on a backend that does populate it.
     /// </summary>
-    private WowGuid128 ResolveLootRollObject(byte lootListId, WowGuid64 legacyOwner, WowGuid128 converted)
+    private WowGuid128 ResolveLootRollObject(byte lootListId, uint itemId, WowGuid64 legacyOwner, WowGuid128 converted)
     {
         if (!legacyOwner.IsEmpty())
             return converted;
 
-        return GetSession().GameState.LootRollObjects.TryGetValue(lootListId, out var remembered)
-            ? remembered
-            : converted;
+        foreach (LootRollEntry roll in GetSession().GameState.LootRolls)
+        {
+            if (roll.LootListID == lootListId && roll.ItemID == itemId)
+                return roll.LootObj;
+        }
+
+        return converted;
+    }
+
+    private void ForgetLootRoll(byte lootListId, uint itemId, WowGuid128 lootObj)
+    {
+        var rolls = GetSession().GameState.LootRolls;
+        int index = rolls.FindIndex(roll => roll.LootListID == lootListId && roll.ItemID == itemId && roll.LootObj == lootObj);
+        if (index >= 0)
+            rolls.RemoveAt(index);
     }
 
     [HandlesSmsg(Opcode.SMSG_LOOT_ROLL)]
@@ -243,12 +310,31 @@ public partial class WorldClient
         WowGuid64 owner = packet.ReadGuid();
         loot.LootObj = owner.ToLootGuid();
         loot.Item.LootListID = (byte)packet.ReadUInt32();
-        loot.LootObj = ResolveLootRollObject(loot.Item.LootListID, owner, loot.LootObj);
         loot.Player = packet.ReadGuid().To128(GetSession().GameState);
         loot.Item.Loot.ItemID = packet.ReadUInt32();
+        loot.LootObj = ResolveLootRollObject(loot.Item.LootListID, loot.Item.Loot.ItemID, owner, loot.LootObj);
         loot.Item.Loot.RandomPropertiesSeed = packet.ReadUInt32();
         loot.Item.Loot.RandomPropertiesID = packet.ReadUInt32();
         loot.Item.Quantity = 1;
+        if (IsCataLegacy)
+        {
+            // TrinityCore 4.3.4 Group::SendLootRoll: the roll is an int32, and a choice just made
+            // is a negative one (-1 pass, -7 greed, -8 disenchant; need is 0 with type 0) where
+            // 3.3.5a sent 128. Read as a byte, the type came out of the middle of the number.
+            int rollNumber = packet.ReadInt32();
+            byte cataRollType = packet.ReadUInt8();
+            if (rollNumber == -1)
+                loot.RollType = RollType.Pass;
+            else if (rollNumber == 0 && cataRollType == 0)
+                loot.RollType = RollType.Need;
+            else
+                loot.RollType = (RollType)cataRollType;
+            loot.Roll = rollNumber > 0 ? rollNumber : 0;
+            loot.Autopassed = packet.ReadBool();
+            SendPacketToClient(loot);
+            return;
+        }
+
         loot.Roll = packet.ReadUInt8();
 
         byte rollType = packet.ReadUInt8();
@@ -275,13 +361,14 @@ public partial class WorldClient
         WowGuid64 wonOwner = packet.ReadGuid();
         loot.LootObj = wonOwner.ToLootGuid();
         loot.Item.LootListID = (byte)packet.ReadUInt32();
-        loot.LootObj = ResolveLootRollObject(loot.Item.LootListID, wonOwner, loot.LootObj);
         loot.Item.Loot.ItemID = packet.ReadUInt32();
+        loot.LootObj = ResolveLootRollObject(loot.Item.LootListID, loot.Item.Loot.ItemID, wonOwner, loot.LootObj);
         loot.Item.Loot.RandomPropertiesSeed = packet.ReadUInt32();
         loot.Item.Loot.RandomPropertiesID = packet.ReadUInt32();
         loot.Item.Quantity = 1;
         loot.Winner = packet.ReadGuid().To128(GetSession().GameState);
-        loot.Roll = packet.ReadUInt8();
+        // 4.3.4 Group::SendLootRollWon: the roll is an int32 here too.
+        loot.Roll = IsCataLegacy ? packet.ReadInt32() : packet.ReadUInt8();
         loot.RollType = (RollType)packet.ReadUInt8();
         if (loot.RollType == RollType.Need)
             loot.MainSpec = 128;
@@ -292,8 +379,7 @@ public partial class WorldClient
         complete.LootListID = loot.Item.LootListID;
         SendPacketToClient(complete);
 
-        // The roll is over; drop the remembered loot object so the slot can be reused.
-        GetSession().GameState.LootRollObjects.Remove(loot.Item.LootListID);
+        ForgetLootRoll(loot.Item.LootListID, loot.Item.Loot.ItemID, loot.LootObj);
     }
 
     [HandlesSmsg(Opcode.SMSG_LOOT_ALL_PASSED)]
@@ -313,8 +399,7 @@ public partial class WorldClient
         complete.LootListID = loot.Item.LootListID;
         SendPacketToClient(complete);
 
-        // The roll is over; drop the remembered loot object so the slot can be reused.
-        GetSession().GameState.LootRollObjects.Remove(loot.Item.LootListID);
+        ForgetLootRoll(loot.Item.LootListID, loot.Item.Loot.ItemID, loot.LootObj);
     }
 
     /// <summary>

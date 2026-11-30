@@ -44,9 +44,31 @@ internal static partial class ServerLogMessages
     public static partial void StopRequested(
         ILogger logger, string SourceFile, string NetDir, string EventName);
 
+    [LoggerMessage(EventId = 608, Level = LogLevel.Error, Message =
+        "This client logs in with SRP and never sends its password, and no legacy account password was given: " +
+        "set HERMES_LegacyServerOptions__Password. Logins will fail until then.")]
+    public static partial void SrpPasswordMissing(
+        ILogger logger, string SourceFile, string NetDir);
+
     // The line that dates a hot reload in the log: packets before it ran the old code.
     [LoggerMessage(EventId = 609, Level = LogLevel.Information,
         Message = "Hot reload #{Number} patched {Types}; dispatch tables rebuilt")]
     public static partial void HotReloadApplied(
         ILogger logger, string SourceFile, string NetDir, int Number, string Types);
+
+    // Fine for a client on the same host, and what a container starts with. Any other client gets
+    // through the login, then is told to connect to itself.
+    [LoggerMessage(EventId = 610, Level = LogLevel.Warning, Message =
+        "ExternalAddress is {ExternalAddress} but the proxy listens on {BindAddress}: a client on another machine " +
+        "will be told to connect to itself. Set ExternalAddress to the IP address clients use to reach this host.")]
+    public static partial void ExternalAddressLoopback(
+        ILogger logger, string SourceFile, string NetDir, string ExternalAddress, string BindAddress);
+
+    [LoggerMessage(EventId = 611, Level = LogLevel.Information, Message = "Removed {Count} {Kind} older than {Days} days ({Megabytes} MB)")]
+    public static partial void OldFilesSwept(
+        ILogger logger, string SourceFile, string NetDir, int Count, string Kind, int Days, long Megabytes);
+
+    [LoggerMessage(EventId = 612, Level = LogLevel.Warning, Message = "HermesProxy {Latest} is out and this is {Current}. Get it from {Url}")]
+    public static partial void UpdateAvailable(
+        ILogger logger, string SourceFile, string NetDir, string Latest, string Current, string Url);
 }

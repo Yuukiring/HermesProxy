@@ -35,15 +35,18 @@ public static class HighGuid
         HighGuidTypeLegacy.Group => HighGuidType.RaidGroup,
         HighGuidTypeLegacy.Group2 => HighGuidType.RaidGroup,
         HighGuidTypeLegacy.MOTransport => HighGuidType.MOTransport, // ?? unused in wpp
+        HighGuidTypeLegacy.MOTransportMangos => HighGuidType.MOTransport,
         HighGuidTypeLegacy.Item => HighGuidType.Item,
         HighGuidTypeLegacy.ItemContainer => HighGuidType.Item, // cmangos 0x4700 → treat as Item
         HighGuidTypeLegacy.DynamicObject => HighGuidType.DynamicObject,
         HighGuidTypeLegacy.GameObject => HighGuidType.GameObject,
         HighGuidTypeLegacy.Transport => HighGuidType.Transport,
+        HighGuidTypeLegacy.TransportMangos => HighGuidType.Transport,
         HighGuidTypeLegacy.Creature => HighGuidType.Creature,
         HighGuidTypeLegacy.Pet => HighGuidType.Pet,
         HighGuidTypeLegacy.Vehicle => HighGuidType.Vehicle,
         HighGuidTypeLegacy.Corpse => HighGuidType.Corpse,
+        HighGuidTypeLegacy.CorpseMangos => HighGuidType.Corpse,
         _ => UnknownLegacy(high),
     };
 

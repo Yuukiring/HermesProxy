@@ -64,6 +64,29 @@ public class RemoteCollisionHeightTests
         Assert.Empty(Sent<MoveUpdateCollisionHeight>(harness));
     }
 
+    // A 3.3.5a server also orders the player's height on a mount (AzerothCore Unit::Mount), and that
+    // one needs its ack, so the client gets both. Only the order is marked for its ack to go back.
+    [Fact]
+    public void OwnMount_TheServersOrderGoesOutBesideTheHeightFromTheFields()
+    {
+        if (LegacyVersion.ExpansionVersion != 3) return;
+        var harness = NewHarness();
+
+        DeliverMount(harness, MovementScenarios.ActivePlayer);
+        byte[] wire = LegacyPacketBuilder.Build(Opcode.SMSG_MOVE_SET_COLLISION_HGT, packet =>
+        {
+            packet.WritePackedGuid(MovementScenarios.ActivePlayer);
+            packet.WriteUInt32(53);         // the server's move counter
+            packet.WriteFloat(2.8f);
+        });
+        harness.Deliver(Opcode.SMSG_MOVE_SET_COLLISION_HGT, wire, harness.Client.HandleMoveSetCollisionHgt);
+
+        var heights = Sent<MoveSetCollisionHeight>(harness).Select(s => (MoveSetCollisionHeight)s.Packet).ToArray();
+        Assert.Equal(2, heights.Length);
+        Assert.Equal(new MoveSetCollisionHeight().SequenceIndex, heights[0].SequenceIndex);
+        Assert.Equal(53u | MoveSetCollisionHeight.ServerOrderBit, heights[1].SequenceIndex);
+    }
+
     [Fact]
     public void AnotherPlayersMount_GoesOutWithItsNextMovement()
     {

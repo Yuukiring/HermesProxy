@@ -198,9 +198,11 @@ public enum UnitField
                            ArrayCount = 2, ArrayMode = ArrayMode.PerElement, ParentBit = 171)]
     UNIT_ATTACK_ROUND_BASE_TIME,
 
-    // ---- RangedAttackRoundBaseTime owner-only Create (bow-fallback) ----
+    // ---- RangedAttackRoundBaseTime owner-only Create (bow-fallback); update bit 45, between
+    // AuraState and BoundingRadius (WPP UpdateFieldsHandler343) ----
 
     [DescriptorCreatePlaceholder(DescriptorType.UInt32, Visibility = FieldVisibility.Owner, CustomWriter = nameof(HermesProxy.World.Objects.Version.V3_4_3_54261.ObjectUpdateBuilder.WriteCreateUnitRangedAttackTime))]
+    [DescriptorUpdateField(nameof(UnitData.RangedAttackRoundBaseTime), DescriptorType.UInt32, bit: 45)]
     UNIT_RANGED_ATTACK_ROUND_TIME_CUSTOM,
 
     // ---- BoundingRadius / CombatReach / NativeDisplayID / MountDisplayID + padding ----
@@ -267,7 +269,7 @@ public enum UnitField
     [DescriptorUpdateField(nameof(UnitData.PetNextLevelExperience), DescriptorType.UInt32, bit: 63)]
     UNIT_PET_NEXT_LEVEL_EXPERIENCE,
 
-    // ---- ModCastSpeed / ModCastHaste (default 1f Create) + float-1 placeholders × 4 + CreatedBySpell + EmoteState + 2× Int16 0 ----
+    // ---- ModCastSpeed / ModCastHaste / ModHaste / ModRangedHaste / ModHasteRegen (default 1f Create) + float-1 placeholder + CreatedBySpell + EmoteState + 2× Int16 0 ----
 
     [DescriptorCreateField(nameof(UnitData.ModCastSpeed), DescriptorType.Float, DefaultExpression = "1f")]
     [DescriptorUpdateField(nameof(UnitData.ModCastSpeed), DescriptorType.Float, bit: 65)]
@@ -276,12 +278,14 @@ public enum UnitField
     [DescriptorUpdateField(nameof(UnitData.ModCastHaste), DescriptorType.Float, bit: 66)]
     UNIT_MOD_CAST_HASTE,
 
-    [DescriptorCreatePlaceholder(DescriptorType.Float, "1f")]
-    UNIT_PAD_FLOAT_ONE_3,
-    [DescriptorCreatePlaceholder(DescriptorType.Float, "1f")]
-    UNIT_PAD_FLOAT_ONE_4,
-    [DescriptorCreatePlaceholder(DescriptorType.Float, "1f")]
-    UNIT_PAD_FLOAT_ONE_5,
+    // The proxy works the melee and ranged ones out of a 3.3.5a server's attack times; their
+    // update bits are below
+    [DescriptorCreateField(nameof(UnitData.ModHaste), DescriptorType.Float, DefaultExpression = "1f")]
+    UNIT_MOD_HASTE,
+    [DescriptorCreateField(nameof(UnitData.ModRangedHaste), DescriptorType.Float, DefaultExpression = "1f")]
+    UNIT_MOD_RANGED_HASTE,
+    [DescriptorCreateField(nameof(UnitData.ModHasteRegen), DescriptorType.Float, DefaultExpression = "1f")]
+    UNIT_MOD_HASTE_REGEN,
     [DescriptorCreatePlaceholder(DescriptorType.Float, "1f")]
     UNIT_PAD_FLOAT_ONE_6,
 
@@ -514,6 +518,13 @@ public enum UnitField
     // ============================================================
 
     // -------- Power group at bit 116 --------
+    // The two regeneration modifiers are owner-only; only the player's own fields fill them.
+    [DescriptorUpdateField(nameof(UnitData.PowerRegenFlatModifier), DescriptorType.Float, bit: 117,
+                           ArrayCount = 7, ArrayMode = ArrayMode.PerElement, ParentBit = 116, MaskOnly = true)]
+    UNIT_POWER_REGEN_FLAT_MODIFIER_UPDATE_MASKONLY,
+    [DescriptorUpdateField(nameof(UnitData.PowerRegenInterruptedFlatModifier), DescriptorType.Float, bit: 127,
+                           ArrayCount = 7, ArrayMode = ArrayMode.PerElement, ParentBit = 116, MaskOnly = true)]
+    UNIT_POWER_REGEN_INTERRUPTED_FLAT_MODIFIER_UPDATE_MASKONLY,
     [DescriptorUpdateField(nameof(UnitData.Power), DescriptorType.Int32, bit: 137,
                            ArrayCount = 7, ArrayMode = ArrayMode.PerElement, ParentBit = 116, MaskOnly = true)]
     UNIT_POWER_UPDATE_MASKONLY,

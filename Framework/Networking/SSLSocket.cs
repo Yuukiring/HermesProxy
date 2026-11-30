@@ -18,6 +18,7 @@
 using Framework.Logging;
 using System;
 using System.Buffers;
+using System.IO;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -30,12 +31,10 @@ namespace Framework.Networking;
 
 public abstract class SSLSocket : ISocket, IDisposable
 {
-    private static readonly Microsoft.Extensions.Logging.ILogger _melNet = Log.CreateMelLogger(Log.CategoryNetwork);
-    private static readonly string _sourceFile = nameof(SSLSocket).PadRight(15);
-    private const string _netDirNone = "";
-
     Socket _socket;
     internal SslStream _stream;
+    // What reads and writes go through: _stream, or the bare NetworkStream on a plain socket.
+    readonly Stream _io;
     IPEndPoint? _remoteEndPoint;
     byte[]? _receiveBuffer;
 
@@ -44,13 +43,18 @@ public abstract class SSLSocket : ISocket, IDisposable
     // in arrival order, which keeps frames in the order they were sent.
     readonly SemaphoreSlim _writeLock = new(1, 1);
 
-    protected SSLSocket(Socket socket)
+    /// <param name="useTls">False for a plain-TCP socket: <see cref="AsyncHandshake"/> is then never
+    /// called and <see cref="AsyncRead"/> starts it. The login web service runs that way for clients
+    /// that refuse the development certificate over HTTPS.</param>
+    protected SSLSocket(Socket socket, bool useTls = true)
     {
         _socket = socket;
         _remoteEndPoint = _socket.RemoteEndPoint as IPEndPoint;
         _receiveBuffer = new byte[ushort.MaxValue];
 
-        _stream = new SslStream(new NetworkStream(socket), false);
+        var network = new NetworkStream(socket);
+        _stream = new SslStream(network, false);
+        _io = useTls ? _stream : network;
     }
 
     public virtual void Dispose()
@@ -71,48 +75,34 @@ public abstract class SSLSocket : ISocket, IDisposable
         return _remoteEndPoint;
     }
 
+    /// <summary>
+    /// Reads until the connection ends, one <see cref="ReadHandler"/> at a time. A handler that
+    /// faults closes this connection. Handlers don't read: the next read is this loop's.
+    /// </summary>
     public async Task AsyncRead()
     {
-        if (!IsOpen() || _receiveBuffer is null)
+        var receiveBuffer = _receiveBuffer;
+        if (receiveBuffer is null)
             return;
 
         try
         {
-            var receiveBuffer = _receiveBuffer;
-            var result = await _stream.ReadAsync(receiveBuffer, 0, receiveBuffer.Length);
-            if (result == 0)
+            while (IsOpen())
             {
-                CloseSocket();
-                return;
-            }
+                var result = await _io.ReadAsync(receiveBuffer.AsMemory());
+                if (result == 0)
+                    break;
 
-            // ReadHandler re-arms the loop itself by awaiting AsyncRead again, so awaiting it here
-            // would chain every read into the previous one and never unwind. It has to stay fire
-            // and forget — but the task must still be observed: a fault that goes unwatched also
-            // skips ReadHandler's own AsyncRead, leaving the connection open and never reading.
-            var handlerTask = ReadHandler(receiveBuffer, result);
-            if (!handlerTask.IsCompletedSuccessfully)
-                ObserveFault(handlerTask, GetRemoteIpEndPoint());
+                await ReadHandler(receiveBuffer, result);
+            }
         }
         catch (Exception ex)
         {
             Log.outException(ex);
         }
-    }
 
-    private static void ObserveFault(Task handlerTask, IPEndPoint? endPoint)
-    {
-        handlerTask.ContinueWith(
-            static (task, state) =>
-            {
-                var ex = task.Exception!.GetBaseException();
-                SslSocketLogMessages.ReadHandlerFaulted(_melNet, ex, _sourceFile, _netDirNone,
-                    state?.ToString() ?? "<unknown>", ex.Message);
-            },
-            endPoint,
-            CancellationToken.None,
-            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
+        if (IsOpen())
+            CloseSocket();
     }
 
     public async Task AsyncHandshake(X509Certificate2 certificate)
@@ -155,7 +145,7 @@ public abstract class SSLSocket : ISocket, IDisposable
         try
         {
             if (IsOpen())
-                await _stream.WriteAsync(buffer.AsMemory(0, length));
+                await _io.WriteAsync(buffer.AsMemory(0, length));
         }
         catch (Exception ex)
         {
@@ -204,9 +194,4 @@ public abstract class SSLSocket : ISocket, IDisposable
     public virtual void OnClose() { Dispose(); }
 
     public bool IsOpen() { return _socket.Connected; }
-
-    public void SetNoDelay(bool enable)
-    {
-        _socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.NoDelay, enable);
-    }
 }

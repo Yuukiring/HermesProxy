@@ -3967,9 +3967,9 @@ public partial class ObjectUpdateBuilder
         data.WriteUInt32(src.PetNextLevelExperience.GetValueOrDefault());
         data.WriteFloat(src.ModCastSpeed ?? 1f);
         data.WriteFloat(src.ModCastHaste ?? 1f);
-        data.WriteFloat(1f);
-        data.WriteFloat(1f);
-        data.WriteFloat(1f);
+        data.WriteFloat(src.ModHaste ?? 1f);
+        data.WriteFloat(src.ModRangedHaste ?? 1f);
+        data.WriteFloat(src.ModHasteRegen ?? 1f);
         data.WriteFloat(1f);
         data.WriteInt32(src.CreatedBySpell.GetValueOrDefault());
         data.WriteInt32(src.EmoteState.GetValueOrDefault());
@@ -4102,6 +4102,7 @@ public partial class ObjectUpdateBuilder
             if (src.AttackRoundBaseTime[0].HasValue) { blocks.SetBit(171); blocks.SetBit(172); }
             if (src.AttackRoundBaseTime[1].HasValue) { blocks.SetBit(171); blocks.SetBit(173); }
         }
+        if (src.RangedAttackRoundBaseTime.HasValue) { blocks.SetBit(45); }
         if (src.BoundingRadius.HasValue) { blocks.SetBit(46); }
         if (src.CombatReach.HasValue) { blocks.SetBit(47); }
         if (src.NativeDisplayID.HasValue) { blocks.SetBit(49); }
@@ -4163,6 +4164,26 @@ public partial class ObjectUpdateBuilder
         if (src.Lifesteal.HasValue) { blocks.SetBit(90); }
         if (src.ScaleDuration.HasValue) { blocks.SetBit(102); }
         if (src.ComboTarget != null) { blocks.SetBit(112); }
+        if (src.PowerRegenFlatModifier != null)
+        {
+            if (src.PowerRegenFlatModifier[0].HasValue) { blocks.SetBit(116); blocks.SetBit(117); }
+            if (src.PowerRegenFlatModifier[1].HasValue) { blocks.SetBit(116); blocks.SetBit(118); }
+            if (src.PowerRegenFlatModifier[2].HasValue) { blocks.SetBit(116); blocks.SetBit(119); }
+            if (src.PowerRegenFlatModifier[3].HasValue) { blocks.SetBit(116); blocks.SetBit(120); }
+            if (src.PowerRegenFlatModifier[4].HasValue) { blocks.SetBit(116); blocks.SetBit(121); }
+            if (src.PowerRegenFlatModifier[5].HasValue) { blocks.SetBit(116); blocks.SetBit(122); }
+            if (src.PowerRegenFlatModifier[6].HasValue) { blocks.SetBit(116); blocks.SetBit(123); }
+        }
+        if (src.PowerRegenInterruptedFlatModifier != null)
+        {
+            if (src.PowerRegenInterruptedFlatModifier[0].HasValue) { blocks.SetBit(116); blocks.SetBit(127); }
+            if (src.PowerRegenInterruptedFlatModifier[1].HasValue) { blocks.SetBit(116); blocks.SetBit(128); }
+            if (src.PowerRegenInterruptedFlatModifier[2].HasValue) { blocks.SetBit(116); blocks.SetBit(129); }
+            if (src.PowerRegenInterruptedFlatModifier[3].HasValue) { blocks.SetBit(116); blocks.SetBit(130); }
+            if (src.PowerRegenInterruptedFlatModifier[4].HasValue) { blocks.SetBit(116); blocks.SetBit(131); }
+            if (src.PowerRegenInterruptedFlatModifier[5].HasValue) { blocks.SetBit(116); blocks.SetBit(132); }
+            if (src.PowerRegenInterruptedFlatModifier[6].HasValue) { blocks.SetBit(116); blocks.SetBit(133); }
+        }
         if (src.Power != null)
         {
             if (src.Power[0].HasValue) { blocks.SetBit(116); blocks.SetBit(137); }
@@ -4304,6 +4325,7 @@ public partial class ObjectUpdateBuilder
         if (blocks.IsBitSet(42)) WriteUpdateUnitFlags2(data, src);
         if (blocks.IsBitSet(43)) data.WriteUInt32(src.Flags3!.Value);
         if (blocks.IsBitSet(44)) data.WriteUInt32(src.AuraState!.Value);
+        if (blocks.IsBitSet(45)) data.WriteUInt32(src.RangedAttackRoundBaseTime!.Value);
         if (blocks.IsBitSet(46)) data.WriteFloat(src.BoundingRadius!.Value);
         if (blocks.IsBitSet(47)) data.WriteFloat(src.CombatReach!.Value);
         if (blocks.IsBitSet(48)) data.WriteFloat(src.DisplayScale!.Value);
@@ -4408,6 +4430,7 @@ public partial class ObjectUpdateBuilder
         if (src.Flags2.HasValue) return true;
         if (src.AuraState.HasValue) return true;
         if (src.AttackRoundBaseTime != null) for (int i = 0; i < 2; i++) if (src.AttackRoundBaseTime[i].HasValue) return true;
+        if (src.RangedAttackRoundBaseTime.HasValue) return true;
         if (src.BoundingRadius.HasValue) return true;
         if (src.CombatReach.HasValue) return true;
         if (src.NativeDisplayID.HasValue) return true;
@@ -4469,6 +4492,8 @@ public partial class ObjectUpdateBuilder
         if (src.Lifesteal.HasValue) return true;
         if (src.ScaleDuration.HasValue) return true;
         if (src.ComboTarget != null) return true;
+        if (src.PowerRegenFlatModifier != null) for (int i = 0; i < 7; i++) if (src.PowerRegenFlatModifier[i].HasValue) return true;
+        if (src.PowerRegenInterruptedFlatModifier != null) for (int i = 0; i < 7; i++) if (src.PowerRegenInterruptedFlatModifier[i].HasValue) return true;
         if (src.Power != null) for (int i = 0; i < 7; i++) if (src.Power[i].HasValue) return true;
         if (src.MaxPower != null) for (int i = 0; i < 7; i++) if (src.MaxPower[i].HasValue) return true;
         if (src.ModPowerRegen != null) for (int i = 0; i < 7; i++) if (src.ModPowerRegen[i].HasValue) return true;

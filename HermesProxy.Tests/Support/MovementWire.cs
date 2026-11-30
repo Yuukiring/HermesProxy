@@ -302,7 +302,9 @@ internal sealed record LegacySpeeds(
     float Walk = 2.5f, float Run = 7f, float RunBack = 4.5f, float Swim = 4.722222f, float SwimBack = 2.5f,
     float Flight = 7f, float FlightBack = 4.5f, float Turn = 3.141594f, float Pitch = 3.141594f);
 
-internal sealed record LegacySpline(bool FinalOrientation, float Orientation, uint Time, uint TimeFull, uint Id, Vector3[] Points, Vector3 EndPoint);
+/// <summary>A create's spline; with <paramref name="JumpGravity"/> it is a leap (WotLK: Trajectory).</summary>
+internal sealed record LegacySpline(bool FinalOrientation, float Orientation, uint Time, uint TimeFull, uint Id, Vector3[] Points, Vector3 EndPoint,
+    float? JumpGravity = null, uint JumpStartTime = 0);
 internal sealed record LegacyGoPosition(WowGuid64 Transport, Vector3 Position, Vector3 Offset, float Orientation, float CorpseOrientation);
 internal sealed record LegacyStationary(Vector3 Position, float Orientation);
 internal sealed record LegacyVehicle(uint Id, float Orientation);
@@ -331,18 +333,21 @@ internal static class LegacyCreateWire
 
     public static uint Bits(float value) => BitConverter.SingleToUInt32Bits(value);
 
-    /// <summary>A whole SMSG_UPDATE_OBJECT carrying this one create.</summary>
-    public static byte[] Build(LegacyCreate create) => LegacyPacketBuilder.Build(Opcode.SMSG_UPDATE_OBJECT, packet =>
+    /// <summary>A whole SMSG_UPDATE_OBJECT carrying these creates.</summary>
+    public static byte[] Build(params LegacyCreate[] creates) => LegacyPacketBuilder.Build(Opcode.SMSG_UPDATE_OBJECT, packet =>
     {
-        packet.WriteUInt32(1);
+        packet.WriteUInt32((uint)creates.Length);
         if (LegacyMovementWire.Era != LegacyEra.WotLK)
             packet.WriteBool(false); // has transport
 
-        packet.WriteUInt8((byte)create.UpdateType);
-        packet.WritePackedGuid(create.Guid);
-        packet.WriteUInt8((byte)create.Type);
-        WriteMovementBlock(packet, create);
-        WriteFields(packet, create);
+        foreach (var create in creates)
+        {
+            packet.WriteUInt8((byte)create.UpdateType);
+            packet.WritePackedGuid(create.Guid);
+            packet.WriteUInt8((byte)create.Type);
+            WriteMovementBlock(packet, create);
+            WriteFields(packet, create);
+        }
     });
 
     private static void WriteMovementBlock(WorldPacket packet, LegacyCreate create)
@@ -430,7 +435,10 @@ internal static class LegacyCreateWire
             _ => (uint)SplineFlagVanilla.FinalOrientation,
         };
 
-        packet.WriteUInt32(spline.FinalOrientation ? finalOrientation : 0u);
+        uint trajectory = spline.JumpGravity != null && LegacyMovementWire.Era == LegacyEra.WotLK
+            ? (uint)SplineFlagWotLK.Trajectory
+            : 0u;
+        packet.WriteUInt32((spline.FinalOrientation ? finalOrientation : 0u) | trajectory);
         if (spline.FinalOrientation)
             packet.WriteFloat(spline.Orientation);
 
@@ -442,8 +450,8 @@ internal static class LegacyCreateWire
         {
             packet.WriteFloat(1f);  // duration multiplier
             packet.WriteFloat(1f);  // duration multiplier next
-            packet.WriteInt32(0);   // vertical acceleration
-            packet.WriteInt32(0);   // start time
+            packet.WriteFloat(spline.JumpGravity ?? 0f);   // vertical acceleration
+            packet.WriteUInt32(spline.JumpStartTime);       // start time
         }
 
         packet.WriteUInt32((uint)spline.Points.Length);

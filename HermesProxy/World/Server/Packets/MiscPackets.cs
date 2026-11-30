@@ -152,81 +152,183 @@ public class CorpseReclaimDelay : ServerPacket, ISpanWritable
     public uint Remaining;
 }
 
-public class SetupCurrency : ServerPacket, ISpanWritable
+public sealed class SetupCurrency : ServerPacket, ISpanWritable
 {
+    internal static readonly ServerPacketLayouts<ServerPacketLayout<SetupCurrency>> Layouts = new(
+        (ClientVersionBuild.Zero, ClientVersionBuild.V4_4_2_60895, new FiveOptionalsLayout()),
+        (ClientVersionBuild.V4_4_2_60895, ClientVersionBuild.Zero, new SevenOptionalsLayout()));
+
+    private static readonly ServerPacketLayout<SetupCurrency> Layout = Layouts.ForRunningClient();
+
     public SetupCurrency() : base(Opcode.SMSG_SETUP_CURRENCY, ConnectionType.Instance) { }
 
-    public override void Write()
-    {
-        _worldPacket.WriteInt32(Data.Count);
+    public override void Write() => Layout.Write(this, _worldPacket);
 
-        foreach (Record data in Data)
-        {
-            _worldPacket.WriteUInt32(data.Type);
-            _worldPacket.WriteUInt32(data.Quantity);
+    public int MaxSize => Layout.MaxSize;
 
-            _worldPacket.WriteBit(data.WeeklyQuantity.HasValue);
-            _worldPacket.WriteBit(data.MaxWeeklyQuantity.HasValue);
-            _worldPacket.WriteBit(data.TrackedQuantity.HasValue);
-            _worldPacket.WriteBit(data.MaxQuantity.HasValue);
-            _worldPacket.WriteBit(data.Unused901.HasValue);
-            _worldPacket.WriteBits(data.Flags, 5);
-            _worldPacket.FlushBits();
-
-            if (data.WeeklyQuantity.HasValue)
-                _worldPacket.WriteUInt32(data.WeeklyQuantity.Value);
-            if (data.MaxWeeklyQuantity.HasValue)
-                _worldPacket.WriteUInt32(data.MaxWeeklyQuantity.Value);
-            if (data.TrackedQuantity.HasValue)
-                _worldPacket.WriteUInt32(data.TrackedQuantity.Value);
-            if (data.MaxQuantity.HasValue)
-                _worldPacket.WriteInt32(data.MaxQuantity.Value);
-            if (data.Unused901.HasValue)
-                _worldPacket.WriteInt32(data.Unused901.Value);
-        }
-    }
+    public int WriteToSpan(Span<byte> buffer) => Layout.WriteToSpan(this, buffer);
 
     // WotLK's CurrencyTypes.db2 has 20 rows, and a full snapshot can carry every one of them
-    // (each item-backed currency stays in the set at zero once the client has seen it).
+    // (each item-backed currency stays in the set at zero once the client has seen it). A longer
+    // list goes through Write.
     private const int MaxCurrencies = 24;
     // Per currency max: 2 uints(8) + bits(2) + 5 optional uints(20) = 30 bytes
     private const int MaxRecordSize = 30;
-    // count(4) + currencies
-    public int MaxSize => 4 + MaxCurrencies * MaxRecordSize;
 
-    public int WriteToSpan(Span<byte> buffer)
+    /// <summary>Up to 3.4.3: five optional fields, a bit each, then five bits of flags.</summary>
+    internal sealed class FiveOptionalsLayout : ServerPacketLayout<SetupCurrency>
     {
-        if (Data.Count > MaxCurrencies)
-            return -1;
+        // count(4) + currencies
+        public override int MaxSize => 4 + MaxCurrencies * MaxRecordSize;
 
-        var writer = new SpanPacketWriter(buffer);
-        writer.WriteInt32(Data.Count);
-
-        foreach (Record data in Data)
+        public override void Write(SetupCurrency packet, WorldPacket data)
         {
-            writer.WriteUInt32(data.Type);
-            writer.WriteUInt32(data.Quantity);
+            data.WriteInt32(packet.Data.Count);
 
-            writer.WriteBit(data.WeeklyQuantity.HasValue);
-            writer.WriteBit(data.MaxWeeklyQuantity.HasValue);
-            writer.WriteBit(data.TrackedQuantity.HasValue);
-            writer.WriteBit(data.MaxQuantity.HasValue);
-            writer.WriteBit(data.Unused901.HasValue);
-            writer.WriteBits(data.Flags, 5);
-            writer.FlushBits();
+            foreach (Record record in packet.Data)
+            {
+                data.WriteUInt32(record.Type);
+                data.WriteUInt32(record.Quantity);
 
-            if (data.WeeklyQuantity.HasValue)
-                writer.WriteUInt32(data.WeeklyQuantity.Value);
-            if (data.MaxWeeklyQuantity.HasValue)
-                writer.WriteUInt32(data.MaxWeeklyQuantity.Value);
-            if (data.TrackedQuantity.HasValue)
-                writer.WriteUInt32(data.TrackedQuantity.Value);
-            if (data.MaxQuantity.HasValue)
-                writer.WriteInt32(data.MaxQuantity.Value);
-            if (data.Unused901.HasValue)
-                writer.WriteInt32(data.Unused901.Value);
+                data.WriteBit(record.WeeklyQuantity.HasValue);
+                data.WriteBit(record.MaxWeeklyQuantity.HasValue);
+                data.WriteBit(record.TrackedQuantity.HasValue);
+                data.WriteBit(record.MaxQuantity.HasValue);
+                data.WriteBit(record.Unused901.HasValue);
+                data.WriteBits(record.Flags, 5);
+                data.FlushBits();
+
+                if (record.WeeklyQuantity.HasValue)
+                    data.WriteUInt32(record.WeeklyQuantity.Value);
+                if (record.MaxWeeklyQuantity.HasValue)
+                    data.WriteUInt32(record.MaxWeeklyQuantity.Value);
+                if (record.TrackedQuantity.HasValue)
+                    data.WriteUInt32(record.TrackedQuantity.Value);
+                if (record.MaxQuantity.HasValue)
+                    data.WriteInt32(record.MaxQuantity.Value);
+                if (record.Unused901.HasValue)
+                    data.WriteInt32(record.Unused901.Value);
+            }
         }
-        return writer.Position;
+
+        public override int WriteToSpan(SetupCurrency packet, Span<byte> buffer)
+        {
+            if (packet.Data.Count > MaxCurrencies)
+                return -1;
+
+            var writer = new SpanPacketWriter(buffer);
+            writer.WriteInt32(packet.Data.Count);
+
+            foreach (Record record in packet.Data)
+            {
+                writer.WriteUInt32(record.Type);
+                writer.WriteUInt32(record.Quantity);
+
+                writer.WriteBit(record.WeeklyQuantity.HasValue);
+                writer.WriteBit(record.MaxWeeklyQuantity.HasValue);
+                writer.WriteBit(record.TrackedQuantity.HasValue);
+                writer.WriteBit(record.MaxQuantity.HasValue);
+                writer.WriteBit(record.Unused901.HasValue);
+                writer.WriteBits(record.Flags, 5);
+                writer.FlushBits();
+
+                if (record.WeeklyQuantity.HasValue)
+                    writer.WriteUInt32(record.WeeklyQuantity.Value);
+                if (record.MaxWeeklyQuantity.HasValue)
+                    writer.WriteUInt32(record.MaxWeeklyQuantity.Value);
+                if (record.TrackedQuantity.HasValue)
+                    writer.WriteUInt32(record.TrackedQuantity.Value);
+                if (record.MaxQuantity.HasValue)
+                    writer.WriteInt32(record.MaxQuantity.Value);
+                if (record.Unused901.HasValue)
+                    writer.WriteInt32(record.Unused901.Value);
+            }
+            return writer.Position;
+        }
+    }
+
+    /// <summary>
+    /// 4.4.2: two more optional fields, the recharge times, each with a bit of its own ahead of the
+    /// flags. Nothing here ever has them, but the two bits must be written: without them the client
+    /// takes its last two presence bits from the flags.
+    /// </summary>
+    internal sealed class SevenOptionalsLayout : ServerPacketLayout<SetupCurrency>
+    {
+        // A 4.3.4 server lists what the character holds of its own currency table, archaeology
+        // fragments and all: forty for a character with every one, where Wrath has twenty rows.
+        private const int MaxCurrenciesCata = 128;
+
+        // count(4) + currencies; seven bits and the flags still fit the same two bytes
+        public override int MaxSize => 4 + MaxCurrenciesCata * MaxRecordSize;
+
+        public override void Write(SetupCurrency packet, WorldPacket data)
+        {
+            data.WriteInt32(packet.Data.Count);
+
+            foreach (Record record in packet.Data)
+            {
+                data.WriteUInt32(record.Type);
+                data.WriteUInt32(record.Quantity);
+
+                data.WriteBit(record.WeeklyQuantity.HasValue);
+                data.WriteBit(record.MaxWeeklyQuantity.HasValue);
+                data.WriteBit(record.TrackedQuantity.HasValue);
+                data.WriteBit(record.MaxQuantity.HasValue);
+                data.WriteBit(record.Unused901.HasValue);
+                data.WriteBit(false); // NextRechargeTime
+                data.WriteBit(false); // RechargeCycleStartTime
+                data.WriteBits(record.Flags, 5);
+                data.FlushBits();
+
+                if (record.WeeklyQuantity.HasValue)
+                    data.WriteUInt32(record.WeeklyQuantity.Value);
+                if (record.MaxWeeklyQuantity.HasValue)
+                    data.WriteUInt32(record.MaxWeeklyQuantity.Value);
+                if (record.TrackedQuantity.HasValue)
+                    data.WriteUInt32(record.TrackedQuantity.Value);
+                if (record.MaxQuantity.HasValue)
+                    data.WriteInt32(record.MaxQuantity.Value);
+                if (record.Unused901.HasValue)
+                    data.WriteInt32(record.Unused901.Value);
+            }
+        }
+
+        public override int WriteToSpan(SetupCurrency packet, Span<byte> buffer)
+        {
+            if (packet.Data.Count > MaxCurrenciesCata)
+                return -1;
+
+            var writer = new SpanPacketWriter(buffer);
+            writer.WriteInt32(packet.Data.Count);
+
+            foreach (Record record in packet.Data)
+            {
+                writer.WriteUInt32(record.Type);
+                writer.WriteUInt32(record.Quantity);
+
+                writer.WriteBit(record.WeeklyQuantity.HasValue);
+                writer.WriteBit(record.MaxWeeklyQuantity.HasValue);
+                writer.WriteBit(record.TrackedQuantity.HasValue);
+                writer.WriteBit(record.MaxQuantity.HasValue);
+                writer.WriteBit(record.Unused901.HasValue);
+                writer.WriteBit(false); // NextRechargeTime
+                writer.WriteBit(false); // RechargeCycleStartTime
+                writer.WriteBits(record.Flags, 5);
+                writer.FlushBits();
+
+                if (record.WeeklyQuantity.HasValue)
+                    writer.WriteUInt32(record.WeeklyQuantity.Value);
+                if (record.MaxWeeklyQuantity.HasValue)
+                    writer.WriteUInt32(record.MaxWeeklyQuantity.Value);
+                if (record.TrackedQuantity.HasValue)
+                    writer.WriteUInt32(record.TrackedQuantity.Value);
+                if (record.MaxQuantity.HasValue)
+                    writer.WriteInt32(record.MaxQuantity.Value);
+                if (record.Unused901.HasValue)
+                    writer.WriteInt32(record.Unused901.Value);
+            }
+            return writer.Position;
+        }
     }
 
     public List<Record> Data = new();
@@ -242,6 +344,52 @@ public class SetupCurrency : ServerPacket, ISpanWritable
         public int? Unused901;
         public byte Flags;                      // 0 = none,
     }
+}
+
+/// <summary>
+/// One currency's new amount, as the 4.4.2 client reads it. Only a 4.3.4 server gives cause to
+/// send it: the older ones have no currency packets, and their list is published as a whole.
+/// </summary>
+public sealed class SetCurrency : ServerPacket
+{
+    public SetCurrency() : base(Opcode.SMSG_SET_CURRENCY, ConnectionType.Instance) { }
+
+    public override void Write()
+    {
+        _worldPacket.WriteUInt32(Type);
+        _worldPacket.WriteUInt32(Quantity);
+        _worldPacket.WriteUInt32(Flags);
+        _worldPacket.WriteUInt32(0); // toasts
+
+        _worldPacket.WriteBit(WeeklyQuantity.HasValue);
+        _worldPacket.WriteBit(TrackedQuantity.HasValue);
+        _worldPacket.WriteBit(false); // MaxQuantity
+        _worldPacket.WriteBit(TotalEarned.HasValue);
+        _worldPacket.WriteBit(SuppressChatLog);
+        _worldPacket.WriteBit(false); // QuantityChange
+        _worldPacket.WriteBit(false); // QuantityGainSource
+        _worldPacket.WriteBit(false); // QuantityLostSource
+        _worldPacket.WriteBit(false); // FirstCraftOperationID
+        _worldPacket.WriteBit(false); // NextRechargeTime
+        _worldPacket.WriteBit(false); // RechargeCycleStartTime
+        _worldPacket.WriteBit(false); // OverflownCurrencyID
+        _worldPacket.FlushBits();
+
+        if (WeeklyQuantity.HasValue)
+            _worldPacket.WriteUInt32(WeeklyQuantity.Value);
+        if (TrackedQuantity.HasValue)
+            _worldPacket.WriteUInt32(TrackedQuantity.Value);
+        if (TotalEarned.HasValue)
+            _worldPacket.WriteUInt32(TotalEarned.Value);
+    }
+
+    public uint Type;
+    public uint Quantity;
+    public uint Flags;
+    public uint? WeeklyQuantity;
+    public uint? TrackedQuantity;
+    public uint? TotalEarned;
+    public bool SuppressChatLog;
 }
 
 class AllAccountCriteria : ServerPacket, ISpanWritable
@@ -695,35 +843,78 @@ public readonly record struct RepopRequest(bool CheckInstance);
 
 public readonly record struct QueryCorpseLocationFromClient(WowGuid128 Player);
 
-public class CorpseLocation : ServerPacket, ISpanWritable
+public sealed class CorpseLocation : ServerPacket, ISpanWritable
 {
+    internal static readonly ServerPacketLayouts<ServerPacketLayout<CorpseLocation>> Layouts = new(
+        (ClientVersionBuild.Zero, ClientVersionBuild.V4_4_2_60895, new PositionAfterActualMapLayout()),
+        (ClientVersionBuild.V4_4_2_60895, ClientVersionBuild.Zero, new PositionLastLayout()));
+
+    private static readonly ServerPacketLayout<CorpseLocation> Layout = Layouts.ForRunningClient();
+
     public CorpseLocation() : base(Opcode.SMSG_CORPSE_LOCATION) { }
 
-    public override void Write()
-    {
-        _worldPacket.WriteBit(Valid);
-        _worldPacket.FlushBits();
-
-        _worldPacket.WritePackedGuid128(Player);
-        _worldPacket.WriteInt32(ActualMapID);
-        _worldPacket.WriteVector3(Position);
-        _worldPacket.WriteInt32(MapID);
-        _worldPacket.WritePackedGuid128(Transport);
-    }
+    public override void Write() => Layout.Write(this, _worldPacket);
 
     public int MaxSize => 1 + PackedGuidHelper.MaxPackedGuid128Size * 2 + 4 + 12 + 4; // bit + 2 GUIDs + int + Vector3 + int
 
-    public int WriteToSpan(Span<byte> buffer)
+    public int WriteToSpan(Span<byte> buffer) => Layout.WriteToSpan(this, buffer);
+
+    /// <summary>Up to 3.4.3: Position between ActualMapID and MapID.</summary>
+    internal sealed class PositionAfterActualMapLayout : ServerPacketLayout<CorpseLocation>
     {
-        var writer = new SpanPacketWriter(buffer);
-        writer.WriteBit(Valid);
-        writer.FlushBits();
-        writer.WritePackedGuid128(Player.Low, Player.High);
-        writer.WriteInt32(ActualMapID);
-        writer.WriteVector3(Position);
-        writer.WriteInt32(MapID);
-        writer.WritePackedGuid128(Transport.Low, Transport.High);
-        return writer.Position;
+        public override void Write(CorpseLocation packet, WorldPacket data)
+        {
+            data.WriteBit(packet.Valid);
+            data.FlushBits();
+
+            data.WritePackedGuid128(packet.Player);
+            data.WriteInt32(packet.ActualMapID);
+            data.WriteVector3(packet.Position);
+            data.WriteInt32(packet.MapID);
+            data.WritePackedGuid128(packet.Transport);
+        }
+
+        public override int WriteToSpan(CorpseLocation packet, Span<byte> buffer)
+        {
+            var writer = new SpanPacketWriter(buffer);
+            writer.WriteBit(packet.Valid);
+            writer.FlushBits();
+            writer.WritePackedGuid128(packet.Player.Low, packet.Player.High);
+            writer.WriteInt32(packet.ActualMapID);
+            writer.WriteVector3(packet.Position);
+            writer.WriteInt32(packet.MapID);
+            writer.WritePackedGuid128(packet.Transport.Low, packet.Transport.High);
+            return writer.Position;
+        }
+    }
+
+    /// <summary>4.4.2 (TrinityCore cata_classic, and the client's reader): Position after Transport.</summary>
+    internal sealed class PositionLastLayout : ServerPacketLayout<CorpseLocation>
+    {
+        public override void Write(CorpseLocation packet, WorldPacket data)
+        {
+            data.WriteBit(packet.Valid);
+            data.FlushBits();
+
+            data.WritePackedGuid128(packet.Player);
+            data.WriteInt32(packet.ActualMapID);
+            data.WriteInt32(packet.MapID);
+            data.WritePackedGuid128(packet.Transport);
+            data.WriteVector3(packet.Position);
+        }
+
+        public override int WriteToSpan(CorpseLocation packet, Span<byte> buffer)
+        {
+            var writer = new SpanPacketWriter(buffer);
+            writer.WriteBit(packet.Valid);
+            writer.FlushBits();
+            writer.WritePackedGuid128(packet.Player.Low, packet.Player.High);
+            writer.WriteInt32(packet.ActualMapID);
+            writer.WriteInt32(packet.MapID);
+            writer.WritePackedGuid128(packet.Transport.Low, packet.Transport.High);
+            writer.WriteVector3(packet.Position);
+            return writer.Position;
+        }
     }
 
     public WowGuid128 Player;
@@ -783,24 +974,64 @@ public readonly record struct ReclaimCorpse(WowGuid128 CorpseGUID);
 
 public readonly record struct StandStateChange(uint StandState);
 
-public class StandStateUpdate : ServerPacket, ISpanWritable
+public sealed class StandStateUpdate : ServerPacket, ISpanWritable
 {
+    internal static readonly ServerPacketLayouts<ServerPacketLayout<StandStateUpdate>> Layouts = new(
+        (ClientVersionBuild.Zero, ClientVersionBuild.V4_4_2_60895, new AnimKitFirstLayout()),
+        (ClientVersionBuild.V4_4_2_60895, ClientVersionBuild.Zero, new StateFirstLayout()));
+
+    private static readonly ServerPacketLayout<StandStateUpdate> Layout = Layouts.ForRunningClient();
+
     public StandStateUpdate() : base(Opcode.SMSG_STAND_STATE_UPDATE) { }
 
-    public override void Write()
+    public override void Write() => Layout.Write(this, _worldPacket);
+
+    public int MaxSize => Layout.MaxSize;
+
+    public int WriteToSpan(Span<byte> buffer) => Layout.WriteToSpan(this, buffer);
+
+    /// <summary>Up to 3.4.3: the anim kit, then the state.</summary>
+    internal sealed class AnimKitFirstLayout : ServerPacketLayout<StandStateUpdate>
     {
-        _worldPacket.WriteUInt32(AnimKitID);
-        _worldPacket.WriteUInt8(StandState);
+        public override int MaxSize => 5; // uint + byte
+
+        public override void Write(StandStateUpdate packet, WorldPacket data)
+        {
+            data.WriteUInt32(packet.AnimKitID);
+            data.WriteUInt8(packet.StandState);
+        }
+
+        public override int WriteToSpan(StandStateUpdate packet, Span<byte> buffer)
+        {
+            var writer = new SpanPacketWriter(buffer);
+            writer.WriteUInt32(packet.AnimKitID);
+            writer.WriteUInt8(packet.StandState);
+            return writer.Position;
+        }
     }
 
-    public int MaxSize => 5; // uint + byte
-
-    public int WriteToSpan(Span<byte> buffer)
+    /// <summary>
+    /// 4.4.2 (docs/protocol, and TrinityCore cata_classic StandStateUpdate::Write): the state, then
+    /// the anim kit. Written the 3.4.3 way, the client read the state from the anim kit's low byte,
+    /// always 0: after sitting down it thought the player stood, and /stand never asked the server.
+    /// </summary>
+    internal sealed class StateFirstLayout : ServerPacketLayout<StandStateUpdate>
     {
-        var writer = new SpanPacketWriter(buffer);
-        writer.WriteUInt32(AnimKitID);
-        writer.WriteUInt8(StandState);
-        return writer.Position;
+        public override int MaxSize => 5; // byte + uint
+
+        public override void Write(StandStateUpdate packet, WorldPacket data)
+        {
+            data.WriteUInt8(packet.StandState);
+            data.WriteUInt32(packet.AnimKitID);
+        }
+
+        public override int WriteToSpan(StandStateUpdate packet, Span<byte> buffer)
+        {
+            var writer = new SpanPacketWriter(buffer);
+            writer.WriteUInt8(packet.StandState);
+            writer.WriteUInt32(packet.AnimKitID);
+            return writer.Position;
+        }
     }
 
     public uint AnimKitID;
@@ -880,6 +1111,62 @@ class PlaySound : ServerPacket, ISpanWritable
     public uint SoundEntryID;
     public WowGuid128 SourceObjectGuid;
     public int BroadcastTextId;
+}
+
+/// <summary>
+/// A unit plays an AnimKit once (TrinityCore cata_classic PlayOneShotAnimKit::Write): the unit,
+/// then the kit.
+/// </summary>
+sealed class PlayOneShotAnimKit : ServerPacket, ISpanWritable
+{
+    public PlayOneShotAnimKit() : base(Opcode.SMSG_PLAY_ONE_SHOT_ANIM_KIT) { }
+
+    public override void Write()
+    {
+        _worldPacket.WritePackedGuid128(Unit);
+        _worldPacket.WriteUInt16(AnimKitID);
+    }
+
+    public int MaxSize => PackedGuidHelper.MaxPackedGuid128Size + 2;
+
+    public int WriteToSpan(Span<byte> buffer)
+    {
+        var writer = new SpanPacketWriter(buffer);
+        writer.WritePackedGuid128(Unit.Low, Unit.High);
+        writer.WriteUInt16(AnimKitID);
+        return writer.Position;
+    }
+
+    public WowGuid128 Unit;
+    public ushort AnimKitID;
+}
+
+/// <summary>
+/// The AnimKit a unit idles in from now on, 0 for none (TrinityCore cata_classic
+/// SetAIAnimKit::Write): the unit, then the kit. Native sends it on the instance connection.
+/// </summary>
+sealed class SetAIAnimKit : ServerPacket, ISpanWritable
+{
+    public SetAIAnimKit() : base(Opcode.SMSG_SET_AI_ANIM_KIT, ConnectionType.Instance) { }
+
+    public override void Write()
+    {
+        _worldPacket.WritePackedGuid128(Unit);
+        _worldPacket.WriteUInt16(AnimKitID);
+    }
+
+    public int MaxSize => PackedGuidHelper.MaxPackedGuid128Size + 2;
+
+    public int WriteToSpan(Span<byte> buffer)
+    {
+        var writer = new SpanPacketWriter(buffer);
+        writer.WritePackedGuid128(Unit.Low, Unit.High);
+        writer.WriteUInt16(AnimKitID);
+        return writer.Position;
+    }
+
+    public WowGuid128 Unit;
+    public ushort AnimKitID;
 }
 
 class PlayObjectSound : ServerPacket, ISpanWritable
@@ -1013,34 +1300,80 @@ class SpecialMountAnim : ServerPacket, ISpanWritable
     public int SequenceVariation;
 }
 
-public class StartMirrorTimer : ServerPacket, ISpanWritable
+public sealed class StartMirrorTimer : ServerPacket, ISpanWritable
 {
+    internal static readonly ServerPacketLayouts<ServerPacketLayout<StartMirrorTimer>> Layouts = new(
+        (ClientVersionBuild.Zero, ClientVersionBuild.V4_4_2_60895, new IntTimerLayout()),
+        (ClientVersionBuild.V4_4_2_60895, ClientVersionBuild.Zero, new ByteTimerLayout()));
+
+    private static readonly ServerPacketLayout<StartMirrorTimer> Layout = Layouts.ForRunningClient();
+
     public StartMirrorTimer() : base(Opcode.SMSG_START_MIRROR_TIMER) { }
 
-    public override void Write()
-    {
-        _worldPacket.WriteInt32((int)Timer);
-        _worldPacket.WriteInt32(Value);
-        _worldPacket.WriteInt32(MaxValue);
-        _worldPacket.WriteInt32(Scale);
-        _worldPacket.WriteInt32(SpellID);
-        _worldPacket.WriteBit(Paused);
-        _worldPacket.FlushBits();
-    }
+    public override void Write() => Layout.Write(this, _worldPacket);
 
     public int MaxSize => 21; // 5 ints + 1 byte for bit
 
-    public int WriteToSpan(Span<byte> buffer)
+    public int WriteToSpan(Span<byte> buffer) => Layout.WriteToSpan(this, buffer);
+
+    /// <summary>Up to 3.4.3: the timer type is a uint32.</summary>
+    internal sealed class IntTimerLayout : ServerPacketLayout<StartMirrorTimer>
     {
-        var writer = new SpanPacketWriter(buffer);
-        writer.WriteInt32((int)Timer);
-        writer.WriteInt32(Value);
-        writer.WriteInt32(MaxValue);
-        writer.WriteInt32(Scale);
-        writer.WriteInt32(SpellID);
-        writer.WriteBit(Paused);
-        writer.FlushBits();
-        return writer.Position;
+        public override void Write(StartMirrorTimer packet, WorldPacket data)
+        {
+            data.WriteInt32((int)packet.Timer);
+            data.WriteInt32(packet.Value);
+            data.WriteInt32(packet.MaxValue);
+            data.WriteInt32(packet.Scale);
+            data.WriteInt32(packet.SpellID);
+            data.WriteBit(packet.Paused);
+            data.FlushBits();
+        }
+
+        public override int WriteToSpan(StartMirrorTimer packet, Span<byte> buffer)
+        {
+            var writer = new SpanPacketWriter(buffer);
+            writer.WriteInt32((int)packet.Timer);
+            writer.WriteInt32(packet.Value);
+            writer.WriteInt32(packet.MaxValue);
+            writer.WriteInt32(packet.Scale);
+            writer.WriteInt32(packet.SpellID);
+            writer.WriteBit(packet.Paused);
+            writer.FlushBits();
+            return writer.Position;
+        }
+    }
+
+    /// <summary>
+    /// 4.4.2 (TrinityCore cata_classic, and the client's reader): the timer type is a byte.
+    /// Written as a uint32, the breath and fatigue bars read their value from the type's high
+    /// bytes.
+    /// </summary>
+    internal sealed class ByteTimerLayout : ServerPacketLayout<StartMirrorTimer>
+    {
+        public override void Write(StartMirrorTimer packet, WorldPacket data)
+        {
+            data.WriteUInt8((byte)packet.Timer);
+            data.WriteInt32(packet.Value);
+            data.WriteInt32(packet.MaxValue);
+            data.WriteInt32(packet.Scale);
+            data.WriteInt32(packet.SpellID);
+            data.WriteBit(packet.Paused);
+            data.FlushBits();
+        }
+
+        public override int WriteToSpan(StartMirrorTimer packet, Span<byte> buffer)
+        {
+            var writer = new SpanPacketWriter(buffer);
+            writer.WriteUInt8((byte)packet.Timer);
+            writer.WriteInt32(packet.Value);
+            writer.WriteInt32(packet.MaxValue);
+            writer.WriteInt32(packet.Scale);
+            writer.WriteInt32(packet.SpellID);
+            writer.WriteBit(packet.Paused);
+            writer.FlushBits();
+            return writer.Position;
+        }
     }
 
     public MirrorTimerType Timer;
@@ -1051,48 +1384,109 @@ public class StartMirrorTimer : ServerPacket, ISpanWritable
     public bool Paused;
 }
 
-public class PauseMirrorTimer : ServerPacket, ISpanWritable
+public sealed class PauseMirrorTimer : ServerPacket, ISpanWritable
 {
+    internal static readonly ServerPacketLayouts<ServerPacketLayout<PauseMirrorTimer>> Layouts = new(
+        (ClientVersionBuild.Zero, ClientVersionBuild.V4_4_2_60895, new IntTimerLayout()),
+        (ClientVersionBuild.V4_4_2_60895, ClientVersionBuild.Zero, new ByteTimerLayout()));
+
+    private static readonly ServerPacketLayout<PauseMirrorTimer> Layout = Layouts.ForRunningClient();
+
     public PauseMirrorTimer() : base(Opcode.SMSG_PAUSE_MIRROR_TIMER) { }
 
-    public override void Write()
-    {
-        _worldPacket.WriteInt32((int)Timer);
-        _worldPacket.WriteBit(Paused);
-        _worldPacket.FlushBits();
-    }
+    public override void Write() => Layout.Write(this, _worldPacket);
 
     public int MaxSize => 5; // int + 1 byte for bit
 
-    public int WriteToSpan(Span<byte> buffer)
+    public int WriteToSpan(Span<byte> buffer) => Layout.WriteToSpan(this, buffer);
+
+    /// <summary>Up to 3.4.3: the timer type is a uint32.</summary>
+    internal sealed class IntTimerLayout : ServerPacketLayout<PauseMirrorTimer>
     {
-        var writer = new SpanPacketWriter(buffer);
-        writer.WriteInt32((int)Timer);
-        writer.WriteBit(Paused);
-        writer.FlushBits();
-        return writer.Position;
+        public override void Write(PauseMirrorTimer packet, WorldPacket data)
+        {
+            data.WriteInt32((int)packet.Timer);
+            data.WriteBit(packet.Paused);
+            data.FlushBits();
+        }
+
+        public override int WriteToSpan(PauseMirrorTimer packet, Span<byte> buffer)
+        {
+            var writer = new SpanPacketWriter(buffer);
+            writer.WriteInt32((int)packet.Timer);
+            writer.WriteBit(packet.Paused);
+            writer.FlushBits();
+            return writer.Position;
+        }
+    }
+
+    /// <summary>4.4.2 (TrinityCore cata_classic, and the client's reader): the timer type is a byte.</summary>
+    internal sealed class ByteTimerLayout : ServerPacketLayout<PauseMirrorTimer>
+    {
+        public override void Write(PauseMirrorTimer packet, WorldPacket data)
+        {
+            data.WriteUInt8((byte)packet.Timer);
+            data.WriteBit(packet.Paused);
+            data.FlushBits();
+        }
+
+        public override int WriteToSpan(PauseMirrorTimer packet, Span<byte> buffer)
+        {
+            var writer = new SpanPacketWriter(buffer);
+            writer.WriteUInt8((byte)packet.Timer);
+            writer.WriteBit(packet.Paused);
+            writer.FlushBits();
+            return writer.Position;
+        }
     }
 
     public MirrorTimerType Timer;
     public bool Paused;
 }
 
-public class StopMirrorTimer : ServerPacket, ISpanWritable
+public sealed class StopMirrorTimer : ServerPacket, ISpanWritable
 {
+    internal static readonly ServerPacketLayouts<ServerPacketLayout<StopMirrorTimer>> Layouts = new(
+        (ClientVersionBuild.Zero, ClientVersionBuild.V4_4_2_60895, new IntTimerLayout()),
+        (ClientVersionBuild.V4_4_2_60895, ClientVersionBuild.Zero, new ByteTimerLayout()));
+
+    private static readonly ServerPacketLayout<StopMirrorTimer> Layout = Layouts.ForRunningClient();
+
     public StopMirrorTimer() : base(Opcode.SMSG_STOP_MIRROR_TIMER) { }
 
-    public override void Write()
-    {
-        _worldPacket.WriteInt32((int)Timer);
-    }
+    public override void Write() => Layout.Write(this, _worldPacket);
 
     public int MaxSize => 4; // int
 
-    public int WriteToSpan(Span<byte> buffer)
+    public int WriteToSpan(Span<byte> buffer) => Layout.WriteToSpan(this, buffer);
+
+    /// <summary>Up to 3.4.3: the timer type is a uint32.</summary>
+    internal sealed class IntTimerLayout : ServerPacketLayout<StopMirrorTimer>
     {
-        var writer = new SpanPacketWriter(buffer);
-        writer.WriteInt32((int)Timer);
-        return writer.Position;
+        public override void Write(StopMirrorTimer packet, WorldPacket data) => data.WriteInt32((int)packet.Timer);
+
+        public override int WriteToSpan(StopMirrorTimer packet, Span<byte> buffer)
+        {
+            var writer = new SpanPacketWriter(buffer);
+            writer.WriteInt32((int)packet.Timer);
+            return writer.Position;
+        }
+    }
+
+    /// <summary>
+    /// 4.4.2 (TrinityCore cata_classic, WowPacketParser 4.4.x): the timer type is a byte. The uint32
+    /// left three bytes the client never read.
+    /// </summary>
+    internal sealed class ByteTimerLayout : ServerPacketLayout<StopMirrorTimer>
+    {
+        public override void Write(StopMirrorTimer packet, WorldPacket data) => data.WriteUInt8((byte)packet.Timer);
+
+        public override int WriteToSpan(StopMirrorTimer packet, Span<byte> buffer)
+        {
+            var writer = new SpanPacketWriter(buffer);
+            writer.WriteUInt8((byte)packet.Timer);
+            return writer.Position;
+        }
     }
 
     public MirrorTimerType Timer;
@@ -1185,81 +1579,149 @@ public class ConquestFormulaConstants : ServerPacket, ISpanWritable
     public float PvpCPNumerator;
 }
 
-public class SeasonInfo : ServerPacket, ISpanWritable
+public sealed class SeasonInfo : ServerPacket, ISpanWritable
 {
+    internal static readonly ServerPacketLayouts<ServerPacketLayout<SeasonInfo>> Layouts = new(
+        (ClientVersionBuild.Zero, ClientVersionBuild.V3_4_3_54261, new OneFlagLayout()),
+        (ClientVersionBuild.V3_4_3_54261, ClientVersionBuild.V4_4_2_60895, new TwoFlagsLayout()),
+        (ClientVersionBuild.V4_4_2_60895, ClientVersionBuild.Zero, new ThreeFlagsLayout()));
+
+    private static readonly ServerPacketLayout<SeasonInfo> Layout = Layouts.ForRunningClient();
+
     public SeasonInfo() : base(Opcode.SMSG_SEASON_INFO) { }
 
+    public override void Write() => Layout.Write(this, _worldPacket);
+
+    public int MaxSize => Layout.MaxSize;
+
+    public int WriteToSpan(Span<byte> buffer) => Layout.WriteToSpan(this, buffer);
+
+    /// <summary>Up to 2.5: five int32 and the weekly reward chest bit.</summary>
+    internal sealed class OneFlagLayout : ServerPacketLayout<SeasonInfo>
+    {
+        public override int MaxSize => 21;
+
+        public override void Write(SeasonInfo packet, WorldPacket data)
+        {
+            data.WriteInt32(packet.MythicPlusSeasonID);
+            data.WriteInt32(packet.CurrentSeason);
+            data.WriteInt32(packet.PreviousSeason);
+            data.WriteInt32(packet.ConquestWeeklyProgressCurrencyID);
+            data.WriteInt32(packet.PvpSeasonID);
+            data.WriteBit(packet.WeeklyRewardChestsEnabled);
+            data.FlushBits();
+        }
+
+        public override int WriteToSpan(SeasonInfo packet, Span<byte> buffer)
+        {
+            var writer = new SpanPacketWriter(buffer);
+            writer.WriteInt32(packet.MythicPlusSeasonID);
+            writer.WriteInt32(packet.CurrentSeason);
+            writer.WriteInt32(packet.PreviousSeason);
+            writer.WriteInt32(packet.ConquestWeeklyProgressCurrencyID);
+            writer.WriteInt32(packet.PvpSeasonID);
+            writer.WriteBit(packet.WeeklyRewardChestsEnabled);
+            writer.FlushBits();
+            return writer.Position;
+        }
+    }
+
+    /// <summary>
+    /// 3.4.3: a sixth int32 the 2.5 layout folded away, the two Mythic+ ids ahead of the arena
+    /// pair, and the uses-teams bit. Writing the shorter form left the client four bytes short: it
+    /// read PvpSeasonID and the trailing bit off the end of the packet, and the two arena seasons
+    /// landed one slot early, so CurrentSeason arrived as a Mythic+ id and PreviousSeason as the
+    /// current arena season.
+    /// </summary>
     /// <remarks>
-    /// V3_4_3 carries a sixth int32 the later layout folded away, and orders the two Mythic+ ids
-    /// ahead of the arena pair. Writing the shorter form left the client four bytes short: it read
-    /// PvpSeasonID and the trailing bit off the end of the packet, and the two arena seasons landed
-    /// one slot early, so CurrentSeason arrived as a Mythic+ id and PreviousSeason as the current
-    /// arena season.
-    /// <para>
     /// Ground truth is the native 3.4.3 wire, 25 bytes in every capture under
     /// <c>refs/native-captures/</c> - e.g. wintergrasp #127:
     /// <c>00000000 00000000 20000000 1F000000 00000000 00000000 00</c>, i.e. two zero Mythic+ ids,
     /// arena season 32, previous 31, then two zeros and the flushed bit byte. Wrathion writes the
     /// same seven fields in <c>WorldPackets::Battleground::SeasonInfo::Write</c>.
-    /// </para>
     /// </remarks>
-    public override void Write()
+    internal sealed class TwoFlagsLayout : ServerPacketLayout<SeasonInfo>
     {
-        if (PvpWire.IsV343)
+        public override int MaxSize => 25;
+
+        public override void Write(SeasonInfo packet, WorldPacket data)
         {
-            _worldPacket.WriteInt32(MythicPlusDisplaySeasonID);
-            _worldPacket.WriteInt32(MythicPlusSeasonID);
-            _worldPacket.WriteInt32(CurrentSeason);
-            _worldPacket.WriteInt32(PreviousSeason);
-            _worldPacket.WriteInt32(ConquestWeeklyProgressCurrencyID);
-            _worldPacket.WriteInt32(PvpSeasonID);
-            _worldPacket.WriteBit(WeeklyRewardChestsEnabled);
-            _worldPacket.WriteBit(CurrentArenaSeasonUsesTeams);
-            _worldPacket.FlushBits();
-            return;
+            WriteSeasons(packet, data);
+            data.WriteBit(packet.WeeklyRewardChestsEnabled);
+            data.WriteBit(packet.CurrentArenaSeasonUsesTeams);
+            data.FlushBits();
         }
 
-        _worldPacket.WriteInt32(MythicPlusSeasonID);
-        _worldPacket.WriteInt32(CurrentSeason);
-        _worldPacket.WriteInt32(PreviousSeason);
-        _worldPacket.WriteInt32(ConquestWeeklyProgressCurrencyID);
-        _worldPacket.WriteInt32(PvpSeasonID);
-        _worldPacket.WriteBit(WeeklyRewardChestsEnabled);
-        _worldPacket.FlushBits();
-    }
-
-    public int MaxSize => 25; // 6 ints + 1 byte for the flushed bit (V3_4_3); older builds write 21
-
-    /// <remarks>Kept in lockstep with <see cref="Write"/>; see the remarks there.</remarks>
-    public int WriteToSpan(Span<byte> buffer)
-    {
-        var writer = new SpanPacketWriter(buffer);
-
-        if (PvpWire.IsV343)
+        public override int WriteToSpan(SeasonInfo packet, Span<byte> buffer)
         {
-            writer.WriteInt32(MythicPlusDisplaySeasonID);
-            writer.WriteInt32(MythicPlusSeasonID);
-            writer.WriteInt32(CurrentSeason);
-            writer.WriteInt32(PreviousSeason);
-            writer.WriteInt32(ConquestWeeklyProgressCurrencyID);
-            writer.WriteInt32(PvpSeasonID);
-            writer.WriteBit(WeeklyRewardChestsEnabled);
-            writer.WriteBit(CurrentArenaSeasonUsesTeams);
+            var writer = new SpanPacketWriter(buffer);
+            WriteSeasons(packet, ref writer);
+            writer.WriteBit(packet.WeeklyRewardChestsEnabled);
+            writer.WriteBit(packet.CurrentArenaSeasonUsesTeams);
             writer.FlushBits();
             return writer.Position;
         }
-
-        writer.WriteInt32(MythicPlusSeasonID);
-        writer.WriteInt32(CurrentSeason);
-        writer.WriteInt32(PreviousSeason);
-        writer.WriteInt32(ConquestWeeklyProgressCurrencyID);
-        writer.WriteInt32(PvpSeasonID);
-        writer.WriteBit(WeeklyRewardChestsEnabled);
-        writer.FlushBits();
-        return writer.Position;
     }
 
-    /// <summary>V3_4_3 only - the first of the two Mythic+ ids, both zero on the native wire.</summary>
+    /// <summary>
+    /// 4.4.1 and later (the 4.4.2 client reads 29 bytes, TrinityCore cata_classic
+    /// <c>WorldPackets::Arena::PvpSeason::Write</c>, WowPacketParser's 5.5.0 reader): one more
+    /// int32 after the 3.4.3 six, and a third bit for the previous season's teams. Sent the 3.4.3
+    /// way, the client read the flag byte as part of that int32 and its bits past the end, so it
+    /// took a team-based server's arena season for a solo one.
+    /// </summary>
+    /// <remarks>
+    /// The int32 is unnamed in every source (WowPacketParser calls it Unknown1027_1) and 0 on the
+    /// native 4.4.2 wire. The client's UI only asks about the current season's teams.
+    /// </remarks>
+    internal sealed class ThreeFlagsLayout : ServerPacketLayout<SeasonInfo>
+    {
+        public override int MaxSize => 29;
+
+        public override void Write(SeasonInfo packet, WorldPacket data)
+        {
+            WriteSeasons(packet, data);
+            data.WriteInt32(0);
+            data.WriteBit(packet.WeeklyRewardChestsEnabled);
+            data.WriteBit(packet.CurrentArenaSeasonUsesTeams);
+            data.WriteBit(false);
+            data.FlushBits();
+        }
+
+        public override int WriteToSpan(SeasonInfo packet, Span<byte> buffer)
+        {
+            var writer = new SpanPacketWriter(buffer);
+            WriteSeasons(packet, ref writer);
+            writer.WriteInt32(0);
+            writer.WriteBit(packet.WeeklyRewardChestsEnabled);
+            writer.WriteBit(packet.CurrentArenaSeasonUsesTeams);
+            writer.WriteBit(false);
+            writer.FlushBits();
+            return writer.Position;
+        }
+    }
+
+    private static void WriteSeasons(SeasonInfo packet, WorldPacket data)
+    {
+        data.WriteInt32(packet.MythicPlusDisplaySeasonID);
+        data.WriteInt32(packet.MythicPlusSeasonID);
+        data.WriteInt32(packet.CurrentSeason);
+        data.WriteInt32(packet.PreviousSeason);
+        data.WriteInt32(packet.ConquestWeeklyProgressCurrencyID);
+        data.WriteInt32(packet.PvpSeasonID);
+    }
+
+    private static void WriteSeasons(SeasonInfo packet, ref SpanPacketWriter writer)
+    {
+        writer.WriteInt32(packet.MythicPlusDisplaySeasonID);
+        writer.WriteInt32(packet.MythicPlusSeasonID);
+        writer.WriteInt32(packet.CurrentSeason);
+        writer.WriteInt32(packet.PreviousSeason);
+        writer.WriteInt32(packet.ConquestWeeklyProgressCurrencyID);
+        writer.WriteInt32(packet.PvpSeasonID);
+    }
+
+    /// <summary>From 3.4.3 on - the first of the two Mythic+ ids, both zero on the native wire.</summary>
     public int MythicPlusDisplaySeasonID;
     public int MythicPlusSeasonID;
     public int PreviousSeason;
@@ -1267,8 +1729,8 @@ public class SeasonInfo : ServerPacket, ISpanWritable
     public int PvpSeasonID;
     public int ConquestWeeklyProgressCurrencyID;
     public bool WeeklyRewardChestsEnabled;
-    /// <summary>V3_4_3 only - the second flag bit. The client's arena UI follows it: with it set the
-    /// PvP and inspect frames show arena teams, as on a 3.3.5a server; clear, they show solo
+    /// <summary>From 3.4.3 on - the second flag bit. The client's arena UI follows it: with it set
+    /// the PvP and inspect frames show arena teams, as on a 3.3.5a server; clear, they show solo
     /// brackets, which a team-based server never fills.</summary>
     public bool CurrentArenaSeasonUsesTeams;
 }
@@ -1340,4 +1802,54 @@ public class ZoneUnderAttack : ServerPacket, ISpanWritable
     }
 
     public int AreaID;
+}
+
+/// <summary>The graveyards the map shows to a dead player. Only a 4.x server names any.</summary>
+public sealed class RequestCemeteryListResponse : ServerPacket
+{
+    public RequestCemeteryListResponse() : base(Opcode.SMSG_REQUEST_CEMETERY_LIST_RESPONSE) { }
+
+    public override void Write()
+    {
+        _worldPacket.WriteBit(IsGossipTriggered);
+        _worldPacket.FlushBits();
+        _worldPacket.WriteInt32(CemeteryID.Count);
+        foreach (uint cemetery in CemeteryID)
+            _worldPacket.WriteUInt32(cemetery);
+    }
+
+    public bool IsGossipTriggered;
+    public List<uint> CemeteryID = [];
+}
+
+public readonly record struct ViolenceLevel(byte Level);
+
+public readonly record struct SetCurrencyFlags(uint CurrencyID, uint Flags);
+
+/// <summary>
+/// A title gained or taken away: the client says so in chat and updates its title list. The
+/// number is the title's bit in the player's known titles.
+/// </summary>
+public sealed class TitleEarned : ServerPacket
+{
+    public TitleEarned(bool lost) : base(lost ? Opcode.SMSG_TITLE_LOST : Opcode.SMSG_TITLE_EARNED) { }
+
+    public override void Write()
+    {
+        _worldPacket.WriteUInt32(Index);
+    }
+
+    public uint Index;
+}
+
+public sealed class TriggerMovie : ServerPacket
+{
+    public TriggerMovie() : base(Opcode.SMSG_TRIGGER_MOVIE) { }
+
+    public override void Write()
+    {
+        _worldPacket.WriteUInt32(MovieID);
+    }
+
+    public uint MovieID;
 }

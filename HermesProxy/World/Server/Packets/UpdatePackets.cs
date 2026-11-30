@@ -38,14 +38,30 @@ public class CreateObjectData
     public MovementInfo? MoveInfo;
     public MovementSpeeds Speeds;
     public ServerSideMovement MoveSpline = null!;
-    public bool NoBirthAnim;
-    public bool EnablePortals;
     public bool PlayHoverAnim;
     public bool ThisIsYou;
     public WowGuid128? AutoAttackVictim;
     public uint VehicleId;
     public float VehicleOrientation;
     public uint TransportPathTimer; // only set for transports
+    /// <summary>
+    /// The legacy create carried UPDATEFLAG_TRANSPORT, so <see cref="TransportPathTimer"/> is the
+    /// server's own path progress rather than "not sent" (0 is a valid progress).
+    /// </summary>
+    public bool HasTransportPathTimer;
+    /// <summary>
+    /// The ServerTime of a 1.14 or 2.5 create: the server's path progress whenever its create
+    /// carried one, 0 included. cMaNGOS sends 0 for an elevator or tram whose map or grid has only
+    /// just loaded, and the wall clock in its place started the client's car at an arbitrary point
+    /// of its path. Only a transport that came without a timer still gets the wall clock.
+    /// </summary>
+    internal uint ClientPathTimer =>
+        HasTransportPathTimer || TransportPathTimer != 0 ? TransportPathTimer : (uint)Time.UnixTime;
+    // The AnimKits a 4.3.4 server's create gives the object: the one it idles in, moves in and
+    // fights in, 0 for none.
+    public ushort AIAnimKitID;
+    public ushort MovementAnimKitID;
+    public ushort MeleeAnimKitID;
     // System.Numerics.Quaternion's default (0,0,0,0) is a non-unit quaternion that
     // the V3_4_3 client rejects on Transport/GameObject CreateObject. Initializing
     // to Identity (0,0,0,1) gives a valid baseline for objects whose legacy server
@@ -151,10 +167,8 @@ public class ObjectUpdate
     /// ServerTime for the create of a transport the proxy parks and sails itself. Native
     /// 3.4.3 writes GameTime::GetGameTimeMS() there, and the client seeds the clock it
     /// compares GameObjectData.Level against from it, so the two must share a source. A
-    /// backend that never relocates its type 11 transports hands us a free-running path
-    /// counter instead, which cannot be extended into a deadline. Null leaves the builder
-    /// forwarding the legacy path progress, which is right for a backend that moves the
-    /// boat itself.
+    /// legacy backend hands us a path period in GAMEOBJECT_LEVEL. Null leaves the builder
+    /// forwarding the legacy path progress for a transport without a stop frame.
     /// </summary>
     public uint? TransportServerTime;
     public DynamicObjectData DynamicObjectData = null!;
@@ -173,25 +187,6 @@ public class ObjectUpdate
     private const sbyte LegacyGameObjectStateReady = 1;    // door closed / transport parked
     private const sbyte ModernTransportStateActive = 24;
     private const sbyte ModernTransportStateStopped = 25;
-
-    /// <summary>
-    /// GO_FLAG_MAP_OBJECT tells the client to load the display as a WMO map object
-    /// instead of an M2 doodad. Type 15 MO_TRANSPORT always is one. Type 11 TRANSPORT
-    /// is mixed, so it has to be split on the display: the Strand of the Ancients and
-    /// Isle of Conquest gunships are WMOs (displays 8409/8410/8587) and AV the V3_4_3
-    /// client without the flag, while Undercity elevators and Deeprun tram cars are
-    /// M2s that render as untextured placeholders *with* it.
-    /// </summary>
-    /// <summary>
-    /// True for the two GameObject types the client drives as transports: type 11
-    /// TRANSPORT and type 15 MO_TRANSPORT. A native 3.4.3 server gives both a
-    /// HighGuid::Transport and sets the ServerTime create bit
-    /// (GameObject.cpp `m_updateFlag.ServerTime = true`); 3.3.5a cores give type 11 a
-    /// plain HighGuid::GameObject instead, so guid high type cannot be used to spot one.
-    /// </summary>
-    internal static bool IsTransportGameObjectType(sbyte? typeId) =>
-        typeId is (sbyte)GameObjectTypeModern.MOTransport
-            or (sbyte)GameObjectTypeModern.Transport;
 
     internal static bool NeedsWmoMapObjectFlag(sbyte? typeId, int? displayId, ClientVersionBuild build) => typeId switch
     {
@@ -216,7 +211,24 @@ public class ObjectUpdate
     /// V3_4_3 server sends. Verified field-by-field against the golden capture
     /// refs/native-captures/wrathion_343_sota_attacker_boat_20260830.pkt.
     /// </summary>
-    private void ApplyTransportGameObjectFixups()
+    internal static bool? ForceTransportV343ForTests;
+
+    /// <summary>
+    /// An elevator or tram whose create gives a 1.14 or 2.5 client the path timer it runs the
+    /// object's animation from. Most cores give these a transport guid. cMaNGOS classic before
+    /// mangos-classic 85e06ac9d, and cMaNGOS TBC before mangos-tbc 52568b667, sent them as plain
+    /// gameobjects (0xF110), still with UPDATEFLAG_TRANSPORT and the path progress. Without the
+    /// timer the client runs the car on a clock of its own while the server carries its rider
+    /// down the tunnel (issue #593). 3.4.3 and later decide this in their own builders.
+    /// </summary>
+    internal bool IsPathTimedTransport =>
+        CreateData is { MoveInfo: not null }
+        && (Guid.GetHighType() == HighGuidType.Transport
+            || (CreateData.HasTransportPathTimer
+                && GameObjectData?.TypeID == (sbyte)GameObjectTypeModern.Transport
+                && !(ForceTransportV343ForTests ?? ModernVersion.IsWotLKClassicOrLater)));
+
+    internal void ApplyTransportGameObjectFixups()
     {
         if (GameObjectData == null)
             return;
@@ -250,33 +262,26 @@ public class ObjectUpdate
         if (needsWmoFlag && (CreateData != null || GameObjectData.Flags != null))
             GameObjectData.Flags = (GameObjectData.Flags ?? 0) | ModernTransportFlag;
 
-        if (!ModernVersion.IsWotLKClassicOrLater
-            || GameObjectData.TypeID != (sbyte)GameObjectTypeModern.Transport)
+        if (!(ForceTransportV343ForTests ?? ModernVersion.IsWotLKClassicOrLater))
             return;
 
-        // Everything below is for backends that do NOT move the transport themselves, and
-        // only the WMO flag above is common to both.
-        //
-        // AzerothCore routes type 11 through StaticTransport -- Battleground::AddObject picks
-        // it via ObjectMgr::IsGameObjectStaticTransport -- which takes HIGHGUID_TRANSPORT and
-        // genuinely relocates the boat and its passengers each tick, with path progress
-        // climbing in GAMEOBJECT_DYNAMIC. The HighGuidType.Transport block below already
-        // forwards that faithfully. TrinityCore instead hands type 11 a plain
-        // HighGuid::GameObject and leaves GameObjectRelocation commented out, so its boat
-        // never moves and needs the parking synthesized below.
-        //
-        // The stop frame and the state translation are a pair and must not be split: the
-        // client indexes _stopFrames[state - GO_STATE_TRANSPORT_STOPPED], so a non-empty
-        // stop-frame array alongside a raw 3.3.5a door state reads index -24 and dies with
-        // ERROR 132. With no stop frame it takes the _stopFrames.empty() path and is safe.
-        // AzerothCore therefore gets neither, which leaves its boat looping its path instead
-        // of docking -- tracked separately, and closing it means translating its state while
-        // keeping its moving boat and riding passengers correct.
-        if (Guid.GetHighType() == HighGuidType.Transport)
+        // A Values update may contain only path progress, with no TypeID. Recognize it from
+        // the type-11 create remembered below. Type-15 MO_TRANSPORT has no slot in this map
+        // and retains its free-running period and path-progress forwarding.
+        var transports = GlobalSession.GameState.SynthesizedTransports;
+        bool isType11 = GameObjectData.TypeID == (sbyte)GameObjectTypeModern.Transport;
+        if (!isType11 && (GameObjectData.TypeID != null || !transports.ContainsKey(Guid)))
             return;
 
         if (GameObjectData.Level is > 0)
             TransportStopFrame = (uint)GameObjectData.Level.Value;
+
+        // A type-11 transport without a pause frame (for example the Deeprun tram)
+        // still loops. State 24/25 and a deadline only make sense with a stop frame.
+        bool isCreate = CreateData?.MoveInfo != null;
+        if (isCreate ? TransportStopFrame is not > 0 && !transports.ContainsKey(Guid)
+                     : !transports.ContainsKey(Guid))
+            return;
 
         // Remember the boat from its create. The ships-start flip arrives later as a Values
         // update carrying only GAMEOBJECT_BYTES_1, so the stop frame it has to sail to is
@@ -285,11 +290,12 @@ public class ObjectUpdate
         //
         // One hash lookup per update: a create always writes its slot, a Values update only
         // reads one that exists. The ref is not held across any other mutation of the map.
-        var transports = GlobalSession.GameState.SynthesizedTransports;
-        bool isCreate = CreateData?.MoveInfo != null;
         ref SynthesizedTransport known = ref isCreate
             ? ref CollectionsMarshal.GetValueRefOrAddDefault(transports, Guid, out _)
             : ref CollectionsMarshal.GetValueRefOrNullRef(transports, Guid);
+        bool firstCreate = isCreate && known.StopFrame == 0;
+        uint legacyPathProgress = Guid.GetHighType() == HighGuidType.Transport
+            ? ObjectData.DynamicFlags.GetValueOrDefault() >> 16 : 0;
         if (isCreate)
         {
             // A re-create keeps whatever sail is already under way (see below).
@@ -316,9 +322,19 @@ public class ObjectUpdate
         else if (GameObjectData.State == LegacyGameObjectStateActive)
             GameObjectData.State = ModernTransportStateStopped;
 
-        // Native sends 255; the V3_4_3 PercentHealth default is meant for destructible
-        // GameObjects and reads as a damaged transport.
-        GameObjectData.PercentHealth = 255;
+        bool hasStopFrame = !Unsafe.IsNullRef(ref known) && known.StopFrame != 0;
+        if (hasStopFrame)
+        {
+            // AC publishes its server-side path progress on every tick. The modern client
+            // must follow the stop-frame deadline instead; leave unrelated fields alone.
+            if (ObjectData.DynamicFlags != null || isCreate)
+                ObjectData.DynamicFlags = 0;
+        }
+
+        // Native sends 255. Do not add a GAMEOBJECT_BYTES_1 delta to a Values packet that
+        // only updates path progress.
+        if (isCreate || GameObjectData.State != null)
+            GameObjectData.PercentHealth = 255;
 
         // Level is a deadline in the game clock, not a period: the client interpolates the
         // transport's path progress toward the state's stop frame only while `now < Level`,
@@ -349,25 +365,41 @@ public class ObjectUpdate
         // to sail to, and keeps the legacy path counter in Level exactly as before.
         uint now = Time.GetMSTime();
         sbyte state = GameObjectData.State ?? 0;
-        bool hasStopFrame = !Unsafe.IsNullRef(ref known) && known.StopFrame != 0;
-        bool sailing = hasStopFrame && known.IsSailing(now) && known.SailTargetState == state;
         if (isCreate)
         {
             if (hasStopFrame)
             {
                 TransportServerTime = now;
-                GameObjectData.Level = (int)(sailing ? known.SailDeadline : now);
+                if (firstCreate && state == ModernTransportStateStopped)
+                {
+                    // A client entering an already-running AC crossing sees a create, not
+                    // the earlier flip. Use AC's 16-bit path fraction to join mid-sail.
+                    uint remaining = known.StopFrame - (uint)((ulong)known.StopFrame * legacyPathProgress / ushort.MaxValue);
+                    uint deadline = now + remaining;
+                    known = known with { SailDeadline = deadline, SailTargetState = state };
+                }
+                else if (known.SailTargetState != 0 && known.SailTargetState != state)
+                {
+                    uint deadline = now + known.StopFrame;
+                    known = known with { SailDeadline = deadline, SailTargetState = state };
+                }
+                else if (known.SailTargetState == 0)
+                    known = known with { SailTargetState = state };
+
+                GameObjectData.Level = (int)(known.SailDeadline != 0 ? known.SailDeadline : now);
             }
             else
             {
                 GameObjectData.Level = (int)CreateData!.TransportPathTimer;
             }
         }
-        else if (state is ModernTransportStateActive or ModernTransportStateStopped)
+        else if (GameObjectData.State is ModernTransportStateActive or ModernTransportStateStopped)
         {
-            if (sailing)
+            if (hasStopFrame && known.SailTargetState == state)
             {
-                GameObjectData.Level = (int)known.SailDeadline;
+                // Repeated AC state/path deltas must not restart a completed crossing.
+                if (known.SailDeadline != 0)
+                    GameObjectData.Level = (int)known.SailDeadline;
             }
             else if (hasStopFrame)
             {
@@ -426,8 +458,10 @@ public class ObjectUpdate
             // CreateObject MoveInfo placeholder. `FlagsExtra = 512` is PreventChangePitch (0x200).
             // Required by all modern Classic clients (V1_14 / V2_5 / V3_4_3) so legacy-server-spawned
             // creatures render — without it creatures spawn invisible while combat events still fire.
-            // Issue #74 reopen confirmed V1_14 needs it too.
-            if (moveInfo.FlagsExtra == 0)
+            // Issue #74 reopen confirmed V1_14 needs it too. The one layout that sends the server's
+            // own extra flags (4.4.2 against 4.3.4) sends them as they are: a native create's are
+            // zero almost every time.
+            if (moveInfo.FlagsExtra == 0 && ModernMovementLayouts.Current != ModernMovementLayout.CataClassic)
                 moveInfo.FlagsExtra = 512;
             CreateData.MoveInfo = moveInfo;
         }
@@ -469,7 +503,7 @@ public class ObjectUpdate
             if (GameObjectData.StateAnimID == null)
                 GameObjectData.StateAnimID = ModernVersion.GetGameObjectStateAnimId();
 
-            if (Guid.GetHighType() == HighGuidType.Transport)
+            if (Guid.GetHighType() == HighGuidType.Transport || IsPathTimedTransport)
             {
                 var transportTimer = CreateData.TransportPathTimer;
                 // A 3.3.5a backend puts the real loop period in GAMEOBJECT_LEVEL
@@ -617,9 +651,29 @@ public class ObjectUpdate
 
 public class UpdateObject : ServerPacket
 {
+    internal static readonly ServerPacketLayouts<UpdateObjectHeader> HeaderLayouts = new(
+        (ClientVersionBuild.Zero, ClientVersionBuild.V4_4_2_60895, new UpdateObjectHeader.CountThenMap()),
+        (ClientVersionBuild.V4_4_2_60895, ClientVersionBuild.Zero, new UpdateObjectHeader.MapThenCount()));
+
+    private static readonly UpdateObjectHeader Header = HeaderLayouts.ForRunningClient();
+
     public UpdateObject(GameSessionData gameState) : base(Opcode.SMSG_UPDATE_OBJECT, ConnectionType.Instance)
     {
         _gameState = gameState;
+    }
+
+    /// <summary>
+    /// A Values entry needs its object; a create brings it. The client applies a batch in wire
+    /// order, so the first entry for the guid decides.
+    /// </summary>
+    public override bool NeedsObject(WowGuid128 guid)
+    {
+        foreach (var update in ObjectUpdates)
+        {
+            if (update.Guid == guid)
+                return update.Type == UpdateTypeModern.Values;
+        }
+        return false;
     }
 
     /// <summary>
@@ -644,6 +698,12 @@ public class UpdateObject : ServerPacket
     // through this hook, the same escape hatch ArenaPackets uses. Null in production.
     internal static bool? ForceV343ForTests;
 
+    // The running client's builder answers, so the filter and the writer agree on what is empty.
+    private static readonly Func<ObjectUpdate, GameSessionData, bool> HasAnyValuesDelta =
+        ModernVersion.GetUpdateFieldsDefiningBuild() == ClientVersionBuild.V4_4_2_60895
+            ? Objects.Version.V4_4_2_60895.ObjectUpdateBuilder.HasAnyValuesDelta
+            : Objects.Version.V3_4_3_54261.ObjectUpdateBuilder.HasAnyValuesDelta;
+
     public static int FilterV3_4_3Values(UpdateObject obj, GameSessionData gameState)
     {
         if (!(ForceV343ForTests ?? ModernVersion.IsWotLKClassicOrLater))
@@ -652,33 +712,16 @@ public class UpdateObject : ServerPacket
         int beforeCount = obj.ObjectUpdates.Count;
         var known = gameState.ClientKnownGuids;
 
-        // First pass: register every CreateObject in this batch as a guid the client
-        // will know after this packet is sent. We add BEFORE the strip pass so that a
-        // Values entry later in the same batch (uncommon but legal) wouldn't be
-        // dropped just because we register guids only after.
         int createKept = 0;
-        foreach (var u in obj.ObjectUpdates)
-        {
-            if (u.Type == UpdateTypeModern.CreateObject1 || u.Type == UpdateTypeModern.CreateObject2)
-            {
-                known.Add(u.Guid);
-                createKept++;
-                if (u.Guid == gameState.CurrentPlayerGuid)
-                {
-                    gameState.ClientHasPlayerObject = true;
-                    gameState.OwnSpawnFallPending = true;
-                }
-                else if (u.Guid == gameState.CurrentPetGuid)
-                    gameState.ClientHasPetObject = true;
-                World.Logging.ObjectLifecycleLogMessages.CreateRegistered(
-                    _melObjLife, u.Guid.Low, u.Guid.High, u.Type);
-            }
-        }
-
         int valuesKept = 0;
         int valuesUnknownStripped = 0;
         int valuesEmptyStripped = 0;
 
+        // One pass in wire order: the client applies the batch in that order, so a CreateObject
+        // makes its guid known to the entries after it and not to the ones before. cMangos sends
+        // an item it has just put in a currency-token slot as a Values entry and then the item's
+        // CreateObject, in one packet; the Values entry came back as CMSG_OBJECT_UPDATE_FAILED,
+        // and the create carries every field it set.
         // Compacted in place rather than through RemoveAll, whose predicate captured this frame
         // and allocated a closure and a delegate on every call - twice per batch.
         var updates = obj.ObjectUpdates;
@@ -686,7 +729,21 @@ public class UpdateObject : ServerPacket
         for (int i = 0; i < updates.Count; i++)
         {
             var u = updates[i];
-            if (u.Type == UpdateTypeModern.Values)
+            if (u.Type == UpdateTypeModern.CreateObject1 || u.Type == UpdateTypeModern.CreateObject2)
+            {
+                known.Add(u.Guid);
+                createKept++;
+                // The player's delivery flag is set by the sending path, after its
+                // CreateObject has been handed to the client outbox. Set here, a batch that
+                // is filtered and then held let a later Values batch skip the pre-create hold.
+                if (u.Guid == gameState.CurrentPlayerGuid)
+                    gameState.OwnSpawnFallPending = true;
+                else if (u.Guid == gameState.CurrentPetGuid)
+                    gameState.ClientHasPetObject = true;
+                World.Logging.ObjectLifecycleLogMessages.CreateRegistered(
+                    _melObjLife, u.Guid.Low, u.Guid.High, u.Type);
+            }
+            else if (u.Type == UpdateTypeModern.Values)
             {
                 // The player's own Values are the one exception: at login the player's create can
                 // still be held for item templates (issue #34), and at a teleport the client is
@@ -708,7 +765,7 @@ public class UpdateObject : ServerPacket
                 // used to live here and answer it a second time; it covered a fraction of the
                 // tree, and every field added to a descriptor after it was written went missing
                 // in game instead of failing a build (issue #235).
-                if (!Objects.Version.V3_4_3_54261.ObjectUpdateBuilder.HasAnyValuesDelta(u, gameState))
+                if (!HasAnyValuesDelta(u, gameState))
                 {
                     valuesEmptyStripped++;
                     World.Logging.ObjectLifecycleLogMessages.ValuesStripped(
@@ -786,13 +843,11 @@ public class UpdateObject : ServerPacket
         NumObjUpdates = (uint)ObjectUpdates.Count;
         MapID = (ushort)_gameState.CurrentMapId!;
 
-        _worldPacket.WriteUInt32(NumObjUpdates);
-        _worldPacket.WriteUInt16(MapID);
-
         // Both scratch buffers are disposed and spliced in as spans: they used to be left to the
         // finalizer with their rentals, and the result was copied out through GetData twice
         // before being copied into the packet a third time.
         using WorldPacket buffer = new();
+        Header.Write(_worldPacket, buffer, NumObjUpdates, MapID);
         if (buffer.WriteBit(!OutOfRangeGuids.Empty() || !DestroyedGuids.Empty()))
         {
             buffer.WriteUInt16((ushort)DestroyedGuids.Count);
@@ -841,6 +896,12 @@ public class UpdateObject : ServerPacket
                     builder.WriteToPacket(data);
                     break;
                 }
+                case ClientVersionBuild.V4_4_2_60895:
+                {
+                    Objects.Version.V4_4_2_60895.ObjectUpdateBuilder builder = new Objects.Version.V4_4_2_60895.ObjectUpdateBuilder(update, _gameState);
+                    builder.WriteToPacket(data);
+                    break;
+                }
                 default:
                     throw new System.ArgumentOutOfRangeException("No object update builder defined for current build.");
             }
@@ -878,11 +939,18 @@ public class HealthUpdate : ServerPacket
     }
 
     public WowGuid128 Guid;
+    public override bool NeedsObject(WowGuid128 guid) => guid == Guid;
     public long Health;
 }
 
-public class PowerUpdate : ServerPacket, ISpanWritable
+public sealed class PowerUpdate : ServerPacket, ISpanWritable
 {
+    internal static readonly ServerPacketLayouts<ServerPacketLayout<PowerUpdate>> Layouts = new(
+        (ClientVersionBuild.Zero, ClientVersionBuild.V4_4_2_60895, new PowerFirstLayout()),
+        (ClientVersionBuild.V4_4_2_60895, ClientVersionBuild.Zero, new TypeFirstLayout()));
+
+    private static readonly ServerPacketLayout<PowerUpdate> Layout = Layouts.ForRunningClient();
+
     // WoW has ~20 power types (mana, rage, focus, energy, combo points, runes, etc.)
     // Practical cap is much lower since a unit only has a few power types
     private const int MaxPowerTypes = 16;
@@ -893,40 +961,112 @@ public class PowerUpdate : ServerPacket, ISpanWritable
         Powers = new List<PowerUpdatePower>();
     }
 
-    public override void Write()
-    {
-        _worldPacket.WritePackedGuid128(Guid);
-        _worldPacket.WriteInt32(Powers.Count);
-        foreach (var power in Powers)
-        {
-            _worldPacket.WriteInt32(power.Power);
-            _worldPacket.WriteUInt8(power.PowerType);
-        }
-    }
+    public override void Write() => Layout.Write(this, _worldPacket);
 
     // MaxSize: PackedGuid128 (18) + int (4) + 16 * (int (4) + byte (1)) = 102
     public int MaxSize => PackedGuidHelper.MaxPackedGuid128Size + 4 + MaxPowerTypes * 5;
 
-    public int WriteToSpan(Span<byte> buffer)
+    public int WriteToSpan(Span<byte> buffer) => Layout.WriteToSpan(this, buffer);
+
+    /// <summary>Up to 3.4.3: each entry is (int32 Power, uint8 PowerType).</summary>
+    internal sealed class PowerFirstLayout : ServerPacketLayout<PowerUpdate>
     {
-        if (Powers.Count > MaxPowerTypes)
-            return -1;
-
-        var writer = new SpanPacketWriter(buffer);
-        writer.WritePackedGuid128(Guid.Low, Guid.High);
-        writer.WriteInt32(Powers.Count);
-
-        foreach (var power in Powers)
+        public override void Write(PowerUpdate packet, WorldPacket data)
         {
-            writer.WriteInt32(power.Power);
-            writer.WriteUInt8(power.PowerType);
+            data.WritePackedGuid128(packet.Guid);
+            data.WriteInt32(packet.Powers.Count);
+            foreach (var power in packet.Powers)
+            {
+                data.WriteInt32(power.Power);
+                data.WriteUInt8(power.PowerType);
+            }
         }
 
-        return writer.Position;
+        public override int WriteToSpan(PowerUpdate packet, Span<byte> buffer)
+        {
+            if (packet.Powers.Count > MaxPowerTypes)
+                return -1;
+
+            var writer = new SpanPacketWriter(buffer);
+            writer.WritePackedGuid128(packet.Guid.Low, packet.Guid.High);
+            writer.WriteInt32(packet.Powers.Count);
+
+            foreach (var power in packet.Powers)
+            {
+                writer.WriteInt32(power.Power);
+                writer.WriteUInt8(power.PowerType);
+            }
+
+            return writer.Position;
+        }
+    }
+
+    /// <summary>4.4.2 (TrinityCore cata_classic, and the client's reader): (uint8 PowerType, int32 Power).</summary>
+    internal sealed class TypeFirstLayout : ServerPacketLayout<PowerUpdate>
+    {
+        public override void Write(PowerUpdate packet, WorldPacket data)
+        {
+            data.WritePackedGuid128(packet.Guid);
+            data.WriteInt32(packet.Powers.Count);
+            foreach (var power in packet.Powers)
+            {
+                data.WriteUInt8(power.PowerType);
+                data.WriteInt32(power.Power);
+            }
+        }
+
+        public override int WriteToSpan(PowerUpdate packet, Span<byte> buffer)
+        {
+            if (packet.Powers.Count > MaxPowerTypes)
+                return -1;
+
+            var writer = new SpanPacketWriter(buffer);
+            writer.WritePackedGuid128(packet.Guid.Low, packet.Guid.High);
+            writer.WriteInt32(packet.Powers.Count);
+
+            foreach (var power in packet.Powers)
+            {
+                writer.WriteUInt8(power.PowerType);
+                writer.WriteInt32(power.Power);
+            }
+
+            return writer.Position;
+        }
     }
 
     public WowGuid128 Guid;
+    public override bool NeedsObject(WowGuid128 guid) => guid == Guid;
     public List<PowerUpdatePower> Powers;
+}
+
+/// <summary>
+/// The fields of SMSG_UPDATE_OBJECT ahead of the removed-objects bit, which differ by build.
+/// </summary>
+internal abstract class UpdateObjectHeader
+{
+    /// <param name="bits">The bit stream the removed-objects flag goes into next.</param>
+    public abstract void Write(WorldPacket data, WorldPacket bits, uint numObjUpdates, ushort mapId);
+
+    /// <summary>Up to 3.4.3: NumObjUpdates, then MapID.</summary>
+    internal sealed class CountThenMap : UpdateObjectHeader
+    {
+        public override void Write(WorldPacket data, WorldPacket bits, uint numObjUpdates, ushort mapId)
+        {
+            data.WriteUInt32(numObjUpdates);
+            data.WriteUInt16(mapId);
+        }
+    }
+
+    /// <summary>4.4.2: MapID, NumObjUpdates, then a bit TrinityCore always sets (unnamed).</summary>
+    internal sealed class MapThenCount : UpdateObjectHeader
+    {
+        public override void Write(WorldPacket data, WorldPacket bits, uint numObjUpdates, ushort mapId)
+        {
+            data.WriteUInt16(mapId);
+            data.WriteUInt32(numObjUpdates);
+            bits.WriteBit(true);
+        }
+    }
 }
 
 public struct PowerUpdatePower

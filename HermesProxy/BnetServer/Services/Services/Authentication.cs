@@ -10,6 +10,7 @@ using Framework.Realm;
 using Google.Protobuf;
 using System;
 using System.Collections.Generic;
+using System.Security.Cryptography;
 using BNetServer.Networking;
 
 namespace BNetServer.Services;
@@ -63,7 +64,7 @@ public partial class BnetServices
 
         ChallengeExternalRequest externalChallenge = new();
         externalChallenge.PayloadType = "web_auth_url";            
-        externalChallenge.Payload = ByteString.CopyFromUtf8($"https://{endpoint.Address}:{endpoint.Port}/bnetserver/login/{logonRequest.Platform}/{logonRequest.ApplicationVersion}/{logonRequest.Locale}/");
+        externalChallenge.Payload = ByteString.CopyFromUtf8($"{LoginServiceManager.Scheme}://{endpoint.Address}:{endpoint.Port}/bnetserver/login/{logonRequest.Platform}/{logonRequest.ApplicationVersion}/{logonRequest.Locale}/");
 
         SendRequest(OriginalHash.ChallengeListener, 3, externalChallenge);
         return BattlenetRpcErrorCode.Ok;
@@ -121,7 +122,7 @@ public partial class BnetServices
             logonResult.GameAccountId.Add(gameAccountId);
         }
 
-        tmpSession.SessionKey = new byte[64].GenerateRandomKey(64);
+        tmpSession.SessionKey = RandomNumberGenerator.GetBytes(64);
         logonResult.SessionKey = ByteString.CopyFrom(tmpSession.SessionKey);
 
         _globalSession = tmpSession;

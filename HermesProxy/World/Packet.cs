@@ -36,7 +36,6 @@ namespace HermesProxy.World;
 /// </summary>
 public readonly record struct PacketLogContext(bool PacketsLog, HermesProxy.Enums.ClientVersionBuild ClientBuild)
 {
-    public static readonly PacketLogContext Disabled = new(false, HermesProxy.Enums.ClientVersionBuild.Zero);
 }
 
 public abstract class ClientPacket : IDisposable
@@ -52,15 +51,6 @@ public abstract class ClientPacket : IDisposable
     {
         _worldPacket.Dispose();
     }
-
-    public uint GetOpcode() { return _worldPacket.GetOpcode(); }
-    public Opcode GetUniversalOpcode()
-    {
-        return ModernVersion.GetUniversalOpcode(GetOpcode());
-    }
-
-    public void LogPacket(ref SniffFile sniffFile, in PacketLogContext context)
-        => _worldPacket.LogPacket(ref sniffFile, in context);
 
     protected WorldPacket _worldPacket;
 }
@@ -91,12 +81,6 @@ public abstract class ServerPacket
             throw new UnmappedOpcodeException(universalOpcode, isModern: true);
     }
 
-    public void Clear()
-    {
-        worldPacket?.Clear();
-        ReleaseData();
-    }
-
     public uint GetOpcode()
     {
         return worldPacket?.GetOpcode() ?? opcode;
@@ -117,11 +101,23 @@ public abstract class ServerPacket
         if (!context.PacketsLog)
             return;
 
-        var sniff = SniffFile.EnsureOpen(ref sniffFile, "modern", (uint)context.ClientBuild, ModernVersion.OpcodeSize);
+        var sniff = SniffFile.EnsureOpen(ref sniffFile, SniffFile.ModernName, (uint)context.ClientBuild, ModernVersion.OpcodeSize);
         sniff.WritePacket(GetOpcode(), false, GetDataSpan());
     }
 
     public abstract void Write();
+
+    /// <summary>
+    /// Whether the client needs <paramref name="guid"/>'s object to take this packet. Without the
+    /// object it drops the packet, with no error and no ack, so while the player's create is on
+    /// its way the client outbox asks every packet this and holds the ones that say yes.
+    /// </summary>
+    /// <remarks>
+    /// Declared on the packet, not at the call that sends it, so that every sender of the packet
+    /// is covered, the next one included. A packet that only mentions a guid stays false: a
+    /// whisper or a guild roster can name an object the client will never have.
+    /// </remarks>
+    public virtual bool NeedsObject(WowGuid128 guid) => false;
 
     /// <remarks>
     /// The bytes stay in the pooled array they were written into, and <see cref="ReleaseData"/>
@@ -389,7 +385,7 @@ public class WorldPacket : ByteBuffer
         if (!context.PacketsLog)
             return;
 
-        var sniff = SniffFile.EnsureOpen(ref sniffFile, "modern", (uint)context.ClientBuild, ModernVersion.OpcodeSize);
+        var sniff = SniffFile.EnsureOpen(ref sniffFile, SniffFile.ModernName, (uint)context.ClientBuild, ModernVersion.OpcodeSize);
         // GetDataSpan: this packet was received into a pooled rental, and GetData would hand back
         // the whole bucket-rounded buffer rather than the payload (issue #248). It starts at the
         // opcode the constructor read.
@@ -478,8 +474,6 @@ public struct LegacyServerPacketHeader
 
     public static bool IsLargePacket(byte firstSizeByte) => (firstSizeByte & 0x80) != 0;
 
-    public void Read(byte[] buffer) => Read(buffer, large: false);
-
     public void Read(byte[] buffer, bool large)
     {
         if (large)
@@ -493,23 +487,6 @@ public struct LegacyServerPacketHeader
             Opcode = BinaryPrimitives.ReadUInt16LittleEndian(buffer.AsSpan(sizeof(ushort)));
         }
     }
-
-    public void Write(ByteBuffer byteBuffer)
-    {
-        if (Size > 0x7FFF)
-        {
-            byteBuffer.WriteUInt8((byte)(0x80 | ((Size >> 16) & 0xFF)));
-            byteBuffer.WriteUInt8((byte)((Size >> 8) & 0xFF));
-            byteBuffer.WriteUInt8((byte)(Size & 0xFF));
-        }
-        else
-        {
-            // Big-endian, to mirror Read.
-            byteBuffer.WriteUInt8((byte)((Size >> 8) & 0xFF));
-            byteBuffer.WriteUInt8((byte)(Size & 0xFF));
-        }
-        byteBuffer.WriteUInt16(Opcode);
-    }
 };
 
 public class LegacyClientPacketHeader
@@ -517,11 +494,6 @@ public class LegacyClientPacketHeader
     public const int StructSize = sizeof(ushort) + sizeof(uint);
     public ushort Size;
     public uint Opcode;
-    public void Read(byte[] buffer)
-    {
-        Size = BinaryPrimitives.ReadUInt16LittleEndian(buffer);
-        Opcode = BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(sizeof(ushort)));
-    }
     public void Write(ByteBuffer byteBuffer)
     {
         byteBuffer.WriteUInt16(Framework.Util.NetworkUtility.EndianConvert(Size));

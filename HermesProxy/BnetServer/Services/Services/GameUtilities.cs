@@ -28,6 +28,8 @@ public partial class BnetServices
             return "bcc1";
         if (ModernVersion.ExpansionVersion == 3)
             return "wotlk1";
+        if (ModernVersion.ExpansionVersion == 4)
+            return "cata1";
         return "b9";
     }
 
@@ -85,7 +87,7 @@ public partial class BnetServices
         if (identity != null)
         {
             var realmListTicketIdentity = Json.CreateObject<RealmListTicketIdentity>(identity.BlobValue.ToStringUtf8(), true)!;
-            var gameAccount = GetSession().AccountInfo.GameAccounts.LookupByKey(realmListTicketIdentity.GameAccountId);
+            var gameAccount = GetSession().AccountInfo.GameAccounts.LookupByKey(checked((uint)realmListTicketIdentity.GameAccountId));
             if (gameAccount != null)
                 GetSession().GameAccountInfo = gameAccount;
         }

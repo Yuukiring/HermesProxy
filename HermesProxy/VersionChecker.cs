@@ -8,7 +8,6 @@ using HermesProxy.World.Objects;
 using System;
 using System.Collections.Frozen;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -72,7 +71,8 @@ public static class VersionChecker
                 or ClientVersionBuild.V1_12_2_6005
                 or ClientVersionBuild.V1_12_3_6141
                 or ClientVersionBuild.V2_4_3_8606
-                or ClientVersionBuild.V3_3_5a_12340 => true,
+                or ClientVersionBuild.V3_3_5a_12340
+                or ClientVersionBuild.V4_3_4_15595 => true,
             _ => false,
         };
 
@@ -129,7 +129,8 @@ public static class VersionChecker
                 or ClientVersionBuild.V1_14_2_42082
                 or ClientVersionBuild.V1_14_2_42214
                 or ClientVersionBuild.V1_14_2_42597
-                or ClientVersionBuild.V3_4_3_54261 => true,
+                or ClientVersionBuild.V3_4_3_54261
+                or ClientVersionBuild.V4_4_2_60895 => true,
             _ => false,
         };
 
@@ -140,6 +141,7 @@ public static class VersionChecker
             1 => ClientVersionBuild.V1_12_1_5875,
             2 => ClientVersionBuild.V2_4_3_8606,
             3 => ClientVersionBuild.V3_3_5a_12340,
+            4 => ClientVersionBuild.V4_3_4_15595,
             _ => ClientVersionBuild.Zero,
         };
     }
@@ -356,6 +358,7 @@ public static class LegacyVersion
                 or ClientVersionBuild.V1_12_3_6141 => ClientVersionBuild.V1_12_1_5875,
             ClientVersionBuild.V2_4_3_8606 => ClientVersionBuild.V2_4_3_8606,
             ClientVersionBuild.V3_3_5a_12340 => ClientVersionBuild.V3_3_5a_12340,
+            ClientVersionBuild.V4_3_4_15595 => ClientVersionBuild.V4_3_4_15595,
             _ => ClientVersionBuild.Zero,
         };
 
@@ -397,24 +400,6 @@ public static class LegacyVersion
         => UpdateFields<T>.FieldsByValue.TryGetValue(field, out int fieldValue) ? fieldValue : -1;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static string GetUpdateFieldName<T>(int field) where T: System.Enum // C# 7.3
-    {
-        var keys = UpdateFields<T>.Keys;
-        var infos = UpdateFields<T>.Infos;
-        if (keys.Length == 0)
-            return field.ToString(CultureInfo.InvariantCulture);
-
-        int idx = Array.BinarySearch(keys, field);
-        if (idx >= 0)
-            return infos[idx].Name;
-
-        idx = ~idx - 1;
-        if (idx < 0) // field lower than every key
-            return field.ToString(CultureInfo.InvariantCulture);
-        return infos[idx].Name + " + " + (field - keys[idx]);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static UpdateFieldInfo? GetUpdateFieldInfo<T>(int field) where T: System.Enum // C# 7.3
     {
         var keys = UpdateFields<T>.Keys;
@@ -437,6 +422,7 @@ public static class LegacyVersion
             ClientVersionBuild.V1_12_1_5875 => typeof(World.Enums.V1_12_1_5875.ResponseCodes),
             ClientVersionBuild.V2_4_3_8606 => typeof(World.Enums.V2_4_3_8606.ResponseCodes),
             ClientVersionBuild.V3_3_5a_12340 => typeof(World.Enums.V3_3_5a_12340.ResponseCodes),
+            ClientVersionBuild.V4_3_4_15595 => typeof(World.Enums.V4_3_4_15595.ResponseCodes),
             _ => null,
         };
 
@@ -488,7 +474,8 @@ public static class LegacyVersion
 
     public static int GetPowersCount()
     {
-        if (RemovedInVersion(ClientVersionBuild.V3_0_2_9056))
+        // 4.x indexes powers by class slot and has five of them (UNIT_FIELD_POWER1..5).
+        if (RemovedInVersion(ClientVersionBuild.V3_0_2_9056) || ExpansionVersion >= 4)
             return 5;
 
         return 7;
@@ -521,6 +508,8 @@ public static class LegacyVersion
         // — Bear Form / shapeshift cast errors displayed as flight-related text.
         if (ModernVersion.IsWotLKClassicOrLater)
         {
+            if (ExpansionVersion >= 4)
+                return (uint)((SpellCastResultCata)result).CastEnum<SpellCastResultV343>();
             if (AddedInVersion(ClientVersionBuild.V3_0_2_9056))
                 return (uint)((SpellCastResultWotLK)result).CastEnum<SpellCastResultV343>();
             else if (AddedInVersion(ClientVersionBuild.V2_0_1_6180))
@@ -585,6 +574,32 @@ public static class ModernVersion
 
     /// <summary>See <see cref="VersionChecker.IsWotLKClassicOrLater"/>.</summary>
     public static readonly bool IsWotLKClassicOrLater = VersionChecker.IsWotLKClassicOrLater(Build);
+
+    /// <summary>
+    /// From 4.4.2 on a player's name is part of its object, and the client reads it there: a
+    /// player created without one shows no name anywhere and cannot be invited. Earlier clients
+    /// ask for the name themselves.
+    /// </summary>
+    public static readonly bool PlayerObjectCarriesName = ExpansionVersion >= 4;
+    /// <summary>
+    /// A battleground announcement about a player ("The Horde Flag was picked up by $n!", Alliance
+    /// or Horde type): from 4.4.2 on the client wants the player as the target, the way TrinityCore
+    /// cata_classic's BroadcastTextBuilder sends it. Given the player as the sender, the 4.4.2 client
+    /// put the line nowhere. The older clients want the player as the sender.
+    /// </summary>
+    public static readonly bool BattlegroundAnnouncementNamesTarget = ExpansionVersion >= 4;
+    /// <summary>
+    /// From 4.4.2 on the character sheet shows the average item level the player's object
+    /// carries, and no legacy server sends one. The proxy works it out for these clients only, so
+    /// the older ones get the bytes they always did.
+    /// </summary>
+    public static readonly bool PlayerObjectCarriesAverageItemLevel = ExpansionVersion >= 4;
+    /// <summary>
+    /// From 4.4.2 on Honor Points (1901) count in hundredths, as Conquest, Justice and Valor Points
+    /// do (CurrencyTypes flag 0x8), and the client divides by 100 what it is sent. The older
+    /// clients count honor in whole points, as a 3.3.5a server does.
+    /// </summary>
+    public static readonly bool CurrenciesInHundredths = ExpansionVersion >= 4;
 
     public static int BuildInt => (int)Build;
     public static string VersionString => Build.ToString();
@@ -730,6 +745,7 @@ public static class ModernVersion
                 or ClientVersionBuild.V2_5_3_42328
                 or ClientVersionBuild.V2_5_3_42598 => ClientVersionBuild.V2_5_3_41750,
             ClientVersionBuild.V3_4_3_54261 => ClientVersionBuild.V3_4_3_54261,
+            ClientVersionBuild.V4_4_2_60895 => ClientVersionBuild.V4_4_2_60895,
             _ => ClientVersionBuild.Zero,
         };
 
@@ -767,24 +783,6 @@ public static class ModernVersion
         => UpdateFields<T>.FieldsByValue.TryGetValue(field, out int fieldValue) ? fieldValue : -1;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static string GetUpdateFieldName<T>(int field) where T: System.Enum // C# 7.3
-    {
-        var keys = UpdateFields<T>.Keys;
-        var infos = UpdateFields<T>.Infos;
-        if (keys.Length == 0)
-            return field.ToString(CultureInfo.InvariantCulture);
-
-        int idx = Array.BinarySearch(keys, field);
-        if (idx >= 0)
-            return infos[idx].Name;
-
-        idx = ~idx - 1;
-        if (idx < 0) // field lower than every key
-            return field.ToString(CultureInfo.InvariantCulture);
-        return infos[idx].Name + " + " + (field - keys[idx]);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static UpdateFieldInfo? GetUpdateFieldInfo<T>(int field) where T: System.Enum // C# 7.3
     {
         var keys = UpdateFields<T>.Keys;
@@ -808,6 +806,7 @@ public static class ModernVersion
             ClientVersionBuild.V2_5_3_41750
                 or ClientVersionBuild.V1_14_1_40688 => typeof(World.Enums.V1_14_1_40688.ResponseCodes),
             ClientVersionBuild.V3_4_3_54261 => typeof(World.Enums.V3_4_3_54261.ResponseCodes),
+            ClientVersionBuild.V4_4_2_60895 => typeof(World.Enums.V3_4_3_54261.ResponseCodes),
             _ => null,
         };
 
@@ -884,19 +883,9 @@ public static class ModernVersion
         };
     }
 
-    public static bool RemovedInClassicVersion(byte classicEraExpansion, byte classicEraMajor, byte classicEraMinor, byte classicExpansion, byte classicMajor, byte classicMinor)
-    {
-        return !AddedInClassicVersion(classicEraExpansion, classicEraMajor, classicEraMinor, classicExpansion, classicMajor, classicMinor);
-    }
-
     public static bool IsVersion(byte expansion, byte major, byte minor)
     {
         return ExpansionVersion == expansion && MajorVersion == major && MinorVersion == minor;
-    }
-
-    public static bool InVersion(ClientVersionBuild build1, ClientVersionBuild build2)
-    {
-        return AddedInVersion(build1) && RemovedInVersion(build2);
     }
 
     public static bool AddedInVersion(ClientVersionBuild build)
@@ -937,6 +926,12 @@ public static class ModernVersion
                 return 15;
             if (AddedInVersion(2, 5, 3))
                 return 13;
+        }
+        else if (ExpansionVersion == 4 && MajorVersion >= 4)
+        {
+            // TrinityCore cata_classic's NUM_ACCOUNT_DATA_TYPES, and what a native 4.4.2.60895
+            // capture carries: 146 bytes, an empty packed guid, the server time and 17 times.
+            return 17;
         }
         else if (!IsClassicVersionBuild())
         {
@@ -1180,15 +1175,6 @@ public static class ModernVersion
             0 => 2,
             1 => 3,
             2 => 5,
-            _ => 0,
-        };
-
-    public static uint GetArenaTeamIndexFromSize(uint size) =>
-        size switch
-        {
-            2 => 0,
-            3 => 1,
-            5 => 2,
             _ => 0,
         };
 

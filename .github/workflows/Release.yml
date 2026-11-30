@@ -32,13 +32,7 @@ permissions:
   contents: read
 
 env:
-  # Multi-SDK: 10.0.x covers master (targets net10.0). The pinned 11.0
-  # preview is available for branches like feature/dotnet11 that target
-  # net11.0 — without it, setup-dotnet@10.0.x fails with NETSDK1045.
-  # Bump the preview pin when a newer preview becomes the local baseline.
-  DOTNET_VERSION: |
-    10.0.x
-    11.0.100-preview.3.26207.106
+  DOTNET_VERSION: 11.0.x
   DOTNET_NOLOGO: true
   DOTNET_CLI_TELEMETRY_OPTOUT: true
 
@@ -48,6 +42,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.next.outputs.tag }}
+      semver: ${{ steps.next.outputs.semver }}
     steps:
       - name: Checkout repository content
         uses: actions/checkout@v7
@@ -109,6 +104,7 @@ jobs:
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "semver=${tag#v}" >> "$GITHUB_OUTPUT"
 
   test:
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
@@ -293,7 +289,7 @@ jobs:
           tar -xzf "$tarball"
           dir=$(find . -maxdepth 1 -name "HermesProxy-Ubuntu-v*" -type d | head -1)
           chmod +x "$dir/HermesProxy"
-          "$dir/HermesProxy" --help || true
+          "$dir/HermesProxy" --help
           echo "OK: Linux x64 binary executes"
 
   release:
@@ -346,3 +342,15 @@ jobs:
             --title "Release $tag ($date)" \
             --generate-notes \
             release-assets/*
+
+  # After `release`, so the build sees the tag and reports the plain version. A manual run can name
+  # any version from any branch, so only an automatic release on master moves `latest`.
+  docker:
+    needs: [version, release]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      version: ${{ needs.version.outputs.semver }}
+      moving-tag: ${{ github.ref == 'refs/heads/master' && inputs.version == '' && 'latest' || '' }}

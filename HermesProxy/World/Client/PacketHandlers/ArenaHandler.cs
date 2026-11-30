@@ -129,8 +129,13 @@ public partial class WorldClient
     internal void HandleArenaTeamEvent(WorldPacket packet)
     {
         ArenaTeamEvent arena = new ArenaTeamEvent();
-        var eventType = (ArenaTeamEventLegacy)packet.ReadUInt8();
-        arena.Event = eventType.CastEnum<ArenaTeamEventModern>();
+        byte eventType = packet.ReadUInt8();
+        // TrinityCore 4.3.4 numbers the events as the modern clients do (ERR_ARENA_TEAM_JOIN_SS = 4);
+        // 3.3.5a starts them one lower. Cast as a 3.3.5a event, a player joining read as leaving
+        // and a disbanded team as no event the client knew.
+        arena.Event = IsCataLegacy
+            ? (ArenaTeamEventModern)eventType
+            : ((ArenaTeamEventLegacy)eventType).CastEnum<ArenaTeamEventModern>();
         byte count = packet.ReadUInt8();
         for (byte i = 0; i < count; i++)
         {
@@ -157,10 +162,25 @@ public partial class WorldClient
     internal void HandleArenaTeamCommandResult(WorldPacket packet)
     {
         ArenaTeamCommandResult arena = new ArenaTeamCommandResult();
+        ArenaTeamCommandErrorLegacy errorType;
+        if (IsCataLegacy)
+        {
+            // TrinityCore 4.3.4 SendArenaTeamCommandResult: both lengths first, as bits, then
+            // player, action, error, team, the strings without terminators.
+            uint playerLength = packet.ReadBits<uint>(7);
+            uint teamLength = packet.ReadBits<uint>(8);
+            arena.PlayerName = packet.ReadString(playerLength);
+            arena.Action = (ArenaTeamCommandType)packet.ReadUInt32();
+            errorType = (ArenaTeamCommandErrorLegacy)packet.ReadUInt32();
+            arena.TeamName = packet.ReadString(teamLength);
+            arena.Error = errorType.CastEnum<ArenaTeamCommandErrorModern>();
+            SendPacketToClient(arena);
+            return;
+        }
         arena.Action = (ArenaTeamCommandType)packet.ReadUInt32();
         arena.TeamName = packet.ReadCString();
         arena.PlayerName = packet.ReadCString();
-        var errorType = (ArenaTeamCommandErrorLegacy)packet.ReadUInt32();
+        errorType = (ArenaTeamCommandErrorLegacy)packet.ReadUInt32();
         arena.Error = errorType.CastEnum<ArenaTeamCommandErrorModern>();
         SendPacketToClient(arena);
     }

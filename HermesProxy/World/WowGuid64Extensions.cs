@@ -18,7 +18,7 @@ public static class WowGuid64Extensions
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public HighGuidType GetHighType() => HighGuid.FromLegacy(guid.GetHighGuidTypeLegacy());
 
-        public ulong GetCounter() => guid.HasEntry()
+        public ulong GetCounter() => guid.HasEntry() && !WowGuid64.IsCataLayout
                 ? (uint)(guid.Low & 0x0000000000FFFFFFul)
                 : (uint)(guid.Low & 0x00000000FFFFFFFFul);
 
@@ -27,7 +27,9 @@ public static class WowGuid64Extensions
             if (!guid.HasEntry())
                 return 0;
 
-            return (uint)((guid.Low >> 24) & 0x0000000000FFFFFFul);
+            return WowGuid64.IsCataLayout
+                ? (uint)((guid.Low >> 32) & 0x00000000000FFFFFul)
+                : (uint)((guid.Low >> 24) & 0x0000000000FFFFFFul);
         }
 
         public bool HasEntry() => guid.GetHighType() switch
@@ -79,20 +81,5 @@ public static class WowGuid64Extensions
         public WowGuid128 To128(GameSessionData gameState) => WowGuid128.Create(guid, gameState);
 
         public WowGuid128 ToLootGuid() => WowGuid128.CreateLootGuid(guid.GetHighGuidTypeLegacy(), guid.GetEntry(), guid.GetCounter());
-
-        public string ToString()
-        {
-            if (guid.Low == 0)
-                return "0x0";
-
-            if (guid.HasEntry())
-            {
-                return "Full: 0x" + guid.Low.ToString("X8") + " Type: " + guid.GetHighType()
-                    + " Entry: " + guid.GetEntry() + " Low: " + guid.GetCounter();
-            }
-
-            return "Full: 0x" + guid.Low.ToString("X8") + " Type: " + guid.GetHighType()
-                + " Low: " + guid.GetCounter();
-        }
     }
 }

@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Security.Cryptography;
 using System.Text;
@@ -32,13 +33,15 @@ public partial class WorldClient
     private static readonly string _netDirSend = Log.FormatDir(LogNetDir.P2S);
     private const string _netDirNone = "";
 
-    // Minimal WotLK 3.3.5a CMSG_AUTH_SESSION addon payload: [uncompressedSize=4][zlib(addonsCount=0)].
-    // Built once; mangos-wotlk accepts a zero-addon-list as valid.
-    private static readonly byte[] EmptyAddonInfoBlob = BuildEmptyAddonInfoBlob();
+    // CMSG_AUTH_SESSION's addon payload from 3.3.5a on: [uncompressedSize][zlib(addonsCount, time)].
+    // The client ends its list with a uint32, the time of the last banned addon it knows of, and a
+    // server reads it after the addons. AzerothCore and TrinityCore 4.3.4 parse the list inside a
+    // try block, so without it they only log a read error. A 4.3.4 core without that guard read
+    // past the end, which ended its whole worldserver on the first CMSG_AUTH_SESSION.
+    internal static readonly byte[] EmptyAddonInfoBlob = BuildAddonInfoBlob([0, 0, 0, 0, 0, 0, 0, 0]);
 
-    private static byte[] BuildEmptyAddonInfoBlob()
+    private static byte[] BuildAddonInfoBlob(ReadOnlySpan<byte> uncompressed)
     {
-        ReadOnlySpan<byte> uncompressed = [0, 0, 0, 0]; // uint32 addonsCount = 0
         using var compressed = new System.IO.MemoryStream();
         using (var deflate = new System.IO.Compression.ZLibStream(compressed, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
             deflate.Write(uncompressed);
@@ -51,12 +54,14 @@ public partial class WorldClient
     }
 
     Socket _clientSocket = null!;
-    bool? _isSuccessful;
+    LegacyHandshake _handshake = new();
     bool _closing;
     uint _queuePosition;
     string _username = null!;
     Realm _realm = null!;
     LegacyWorldCrypt _worldCrypt = null!;
+    // 4.x servers compress through one zlib stream per connection; see LegacyStreamInflater.
+    LegacyStreamInflater? _inflater;
     GlobalSessionData _globalSession = null!;
     // Built alongside _globalSession in ConnectToWorldServer; the ctor runs before a session exists.
     SessionContext _sessionContext;
@@ -68,9 +73,15 @@ public partial class WorldClient
     /// client gives up, which is exactly how a session freeze used to read as a random drop.
     /// </summary>
     private const long SlowSendWarnMs = 2_000;
-    Timer? _keepAliveTimer;
+    ITimer? _keepAliveTimer;
     uint _keepAlivePingSerial;
-    const int KeepAliveIntervalMs = 30_000;
+    long _lastPingAt;
+    const int KeepAliveCheckMs = 5_000;
+    // Past the client's 30 s between pings, well inside the 60 s TrinityCore's SocketTimeOutTimeActive
+    // gives a player.
+    const int KeepAliveSilenceMs = 32_000;
+    // Tests put a fake clock here.
+    internal TimeProvider Clock = TimeProvider.System;
 
     // One delegate for the life of the connection, so posting a packet to the executor allocates
     // nothing per packet.
@@ -108,7 +119,7 @@ public partial class WorldClient
             return;
 
         // Legacy server opcodes are 2 bytes on every build.
-        var sniff = SniffFile.EnsureOpen(ref session.LegacySniff, "legacy", (uint)LegacyVersion.Build, sizeof(ushort));
+        var sniff = SniffFile.EnsureOpen(ref session.LegacySniff, SniffFile.LegacyName, (uint)LegacyVersion.Build, sizeof(ushort));
 
         // GetDataSpan, not GetData: received packets sit in an ArrayPool rental rounded up to a
         // bucket, so GetData would staple that slack onto every captured server packet and make
@@ -119,11 +130,13 @@ public partial class WorldClient
     public bool ConnectToWorldServer(Realm realm, GlobalSessionData globalSession)
     {
         _worldCrypt = null!;
+        _inflater?.Dispose();
+        _inflater = IsCataLegacy ? new LegacyStreamInflater() : null;
         _realm = realm;
         _globalSession = globalSession;
         _sessionContext = new SessionContext(globalSession, globalSession.RealmSocket, this);
         _username = globalSession.Username;
-        _isSuccessful = null;
+        _handshake = new LegacyHandshake();
         LastAuthResult = null;
 
         WorldClientLogMessages.ConnectingToWorldServer(_melNet, _sourceFile, _netDirNone);
@@ -138,33 +151,26 @@ public partial class WorldClient
             NetworkUtils.EnableKeepAlive(_clientSocket, idleSeconds: 30, intervalSeconds: 5, retryCount: 3);
             // Connect to the specified host.
             var endPoint = new IPEndPoint(ip, realm.Port);
-            _clientSocket.BeginConnect(endPoint, ConnectCallback, null);
+            ConnectAndReceive(endPoint).ObserveFaults(endPoint);
         }
         catch (Exception ex)
         {
             Log.Print(LogType.Error, $"Socket Error: {ex.Message}");
-            _isSuccessful = false;
+            _handshake.Refuse();
         }
 
         // Covers the TCP connect and the legacy handshake behind it. A server that accepts and
         // then says nothing used to hold this thread — the modern client's realm socket thread —
         // for as long as it stayed up.
-        long deadline = Environment.TickCount64 + (long)WorldServerHandshakeTimeout.TotalMilliseconds;
-        while (_isSuccessful == null)
+        if (!_handshake.Wait(WorldServerHandshakeTimeout))
         {
-            if (Environment.TickCount64 >= deadline)
-            {
-                Log.Print(LogType.Error,
-                    $"Legacy world server {realm.ExternalAddress}:{realm.Port} did not complete the handshake within {WorldServerHandshakeTimeout.TotalSeconds:F0} s");
-                _isSuccessful = false;
-                CloseClientSocket();
-                break;
-            }
-
-            Thread.Sleep(1);
+            Log.Print(LogType.Error,
+                $"Legacy world server {realm.ExternalAddress}:{realm.Port} did not complete the handshake within {WorldServerHandshakeTimeout.TotalSeconds:F0} s");
+            _handshake.TryRefuse();
+            CloseClientSocket();
         }
 
-        return (bool)_isSuccessful;
+        return _handshake.IsAccepted;
     }
 
     private void CloseClientSocket()
@@ -179,7 +185,7 @@ public partial class WorldClient
 
     public bool IsAuthenticated()
     {
-        return _isSuccessful == true;
+        return _handshake.IsAccepted;
     }
 
     private void InitializeEncryption(byte[] sessionKey)
@@ -195,6 +201,7 @@ public partial class WorldClient
                 _worldCrypt = new TbcWorldCrypt();
                 break;
             case ClientVersionBuild.V3_3_5a_12340:
+            case ClientVersionBuild.V4_3_4_15595:   // same ARC4 header keys (TrinityCore 4.3.4 WorldPacketCrypt)
                 _worldCrypt = new WotlkWorldCrypt();
                 break;
         }
@@ -236,13 +243,14 @@ public partial class WorldClient
         return _queuePosition;
     }
 
-    private void ConnectCallback(IAsyncResult AR)
+    private async Task ConnectAndReceive(IPEndPoint endPoint)
     {
         try
         {
+            await _clientSocket.ConnectAsync(endPoint);
+
             WorldClientLogMessages.ConnectionEstablished(_melNet, _sourceFile, _netDirNone);
 
-            _clientSocket.EndConnect(AR);
             _clientSocket.ReceiveBufferSize = 65535;
             _clientSocket.NoDelay = true;
 
@@ -254,15 +262,17 @@ public partial class WorldClient
             // a client-side disconnect. Matches SocketBase's deadline so both directions behave
             // the same way under a stalled peer.
             _clientSocket.SendTimeout = 15_000;
-
-            _ = Task.Run(ReceiveLoop);
         }
         catch (Exception ex)
         {
             Log.Print(LogType.Error, $"Connect Error: {ex.Message}");
-            if (_isSuccessful == null)
-                _isSuccessful = false;
+            _handshake.TryRefuse();
+            return;
         }
+
+        // A connect can finish at once, and the caller has the handshake to wait for.
+        await Task.Yield();
+        await ReceiveLoop();
     }
 
     // Pooled: the receive loop awaits this three times per legacy packet, and every await that
@@ -294,11 +304,8 @@ public partial class WorldClient
     private void HandleDisconnect(string reason)
     {
         Log.PrintNet(LogType.Error, LogNetDir.S2P, $"Socket Closed By GameWorldServer ({reason})");
-        if (_isSuccessful == null)
-        {
-            _isSuccessful = false;
+        if (_handshake.TryRefuse())
             return;
-        }
 
         if (_closing || GetSession().WorldClient != this)
             return;
@@ -311,6 +318,12 @@ public partial class WorldClient
     {
         try
         {
+            if (IsCataLegacy && !await ExchangeConnectionGreeting())
+            {
+                HandleDisconnect("greeting");
+                return;
+            }
+
             while (true)
             {
                 // Explicit length: _headerBuffer is sized for the 5-byte large form, so an
@@ -385,6 +398,20 @@ public partial class WorldClient
                         return;
                     }
 
+                    if (_inflater != null && (header.Opcode & CompressedOpcodeFlag) != 0)
+                    {
+                        byte[]? inflated = InflatePacket(buffer, (int)packetSize, header.Opcode, out int inflatedSize);
+                        if (inflated == null)
+                        {
+                            HandleDisconnect("compressed payload");
+                            return;
+                        }
+
+                        ArrayPool<byte>.Shared.Return(buffer);
+                        buffer = inflated;
+                        packetSize = (uint)inflatedSize;
+                    }
+
                     WorldPacket packet = new WorldPacket(buffer, (int)packetSize, isPooled: true);
                     packetOwnsBuffer = true;
                     packet.SetReceiveTime(Environment.TickCount);
@@ -402,15 +429,52 @@ public partial class WorldClient
         catch(Exception e)
         {
             WorldClientLogMessages.PacketReadError(_melLog, e, _sourceFile, _netDirRecv, e.Message);
-            if (_isSuccessful == null)
-                _isSuccessful = false;
-            else if (!_closing && GetSession().WorldClient == this)
+            if (!_handshake.TryRefuse() && !_closing && GetSession().WorldClient == this)
             {
                 Disconnect();
                 GetSession().OnDisconnect();
             }
         }
     }
+
+    // A 4.x server marks a compressed packet with this opcode bit; the body is the uint32 size of
+    // the original body, then that body deflated (TrinityCore 4.3.4 WorldPacket::Compress).
+    private const ushort CompressedOpcodeFlag = 0x8000;
+
+    /// <summary>
+    /// Inflates a compressed packet (opcode in the first two bytes, as the receive loop lays it out)
+    /// into a new pooled buffer with the flag cleared, or returns null on a malformed one.
+    /// </summary>
+    private byte[]? InflatePacket(byte[] buffer, int packetSize, ushort opcode, out int inflatedSize)
+    {
+        inflatedSize = 0;
+        const int SizeOffset = sizeof(ushort);
+        if (packetSize < SizeOffset + sizeof(uint))
+            return null;
+
+        uint bodySize = BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(SizeOffset));
+        if (bodySize > MaxInflatedPacketSize)
+        {
+            WorldClientLogMessages.BadCompressedPacket(_melLog, _sourceFile, _netDirRecv, opcode, bodySize);
+            return null;
+        }
+
+        byte[] inflated = ArrayPool<byte>.Shared.Rent(sizeof(ushort) + (int)bodySize);
+        BinaryPrimitives.WriteUInt16LittleEndian(inflated, (ushort)(opcode & ~CompressedOpcodeFlag));
+        int compressedOffset = SizeOffset + sizeof(uint);
+        if (!_inflater!.TryInflate(buffer.AsSpan(compressedOffset, packetSize - compressedOffset), inflated.AsSpan(sizeof(ushort), (int)bodySize)))
+        {
+            ArrayPool<byte>.Shared.Return(inflated);
+            WorldClientLogMessages.BadCompressedPacket(_melLog, _sourceFile, _netDirRecv, opcode, bodySize);
+            return null;
+        }
+
+        inflatedSize = sizeof(ushort) + (int)bodySize;
+        return inflated;
+    }
+
+    // Far above any real packet; a size beyond it is a desynced stream, not a payload to rent for.
+    private const uint MaxInflatedPacketSize = 16 * 1024 * 1024;
 
     // C P>S: Sends data to world server.
     // Wave 2-C send-loop refactor was reverted on this side after a regression: the legacy
@@ -491,8 +555,7 @@ public partial class WorldClient
             catch (Exception ex)
             {
                 Log.PrintNet(LogType.Error, LogNetDir.P2S, $"Packet Write Error: {ex.Message}");
-                if (_isSuccessful == null)
-                    _isSuccessful = false;
+                _handshake.TryRefuse();
             }
             finally
             {
@@ -512,14 +575,14 @@ public partial class WorldClient
 
     // Opcodes the legacy server may legitimately send before SMSG_AUTH_RESPONSE
     // that we don't translate. Without this allow-list the default arm below
-    // flips _isSuccessful to false on the unknown packet and kills the
+    // refuses the handshake on the unknown packet and kills it
     // handshake before AuthResponse arrives — e.g. Kronos / VMaNGOS / cMaNGOS
     // 1.12 sending SMSG_WARDEN_DATA mid-auth (issue #62).
     private static bool IsIgnorableDuringHandshake(Opcode op)
     {
         // SMSG_CACHE_VERSION is pushed unprompted right after connect by TC-derived cores
         // (AzerothCore included); if it lands before SMSG_AUTH_RESPONSE it would otherwise
-        // flip _isSuccessful to false and abort an otherwise healthy handshake.
+        // refuse and abort an otherwise healthy handshake.
         return op == Opcode.SMSG_WARDEN_DATA
             || op == Opcode.SMSG_CACHE_VERSION;
     }
@@ -537,7 +600,7 @@ public partial class WorldClient
     /// </remarks>
     private void DispatchPacket(WorldPacket packet)
     {
-        if (_isSuccessful == null || _globalSession == null)
+        if (_handshake.IsPending || _globalSession == null)
         {
             using (packet)
                 HandlePacket(packet);
@@ -578,10 +641,16 @@ public partial class WorldClient
         switch (universalOpcode)
         {
             case Opcode.SMSG_AUTH_CHALLENGE:
-                HandleAuthChallenge(packet);
+                if (IsCataLegacy)
+                    HandleAuthChallengeCata(packet);
+                else
+                    HandleAuthChallenge(packet);
                 break;
             case Opcode.SMSG_AUTH_RESPONSE:
-                HandleAuthResponse(packet);
+                if (IsCataLegacy)
+                    HandleAuthResponseCata(packet);
+                else
+                    HandleAuthResponse(packet);
                 break;
             case Opcode.SMSG_ADDON_INFO:
                 break; // don't need to handle
@@ -595,9 +664,12 @@ public partial class WorldClient
                 }
                 else
                 {
-                    WorldClientLogMessages.NoHandlerForOpcode(_melLog, _sourceFile, _netDirRecv, universalOpcode.ToStringFast(), packet.GetOpcode());
-                    if (_isSuccessful == null && !IsIgnorableDuringHandshake(universalOpcode))
-                        _isSuccessful = false;
+                    if (DeliberatelyUnhandledOpcodes.IsFromServer(universalOpcode))
+                        WorldClientLogMessages.LeftUnhandledOnPurpose(_melLog, _sourceFile, _netDirRecv, universalOpcode, packet.GetOpcode());
+                    else
+                        WorldClientLogMessages.NoHandlerForOpcode(_melLog, _sourceFile, _netDirRecv, universalOpcode.ToStringFast(), packet.GetOpcode());
+                    if (_handshake.IsPending && !IsIgnorableDuringHandshake(universalOpcode))
+                        _handshake.TryRefuse();
                 }
                 break;
         }
@@ -685,37 +757,6 @@ public partial class WorldClient
         }
     }
 
-    private unsafe void HandleGeneratedPacket(
-        delegate*<ref SpanPacketReader, in SessionContext, void> thunk,
-        WorldPacket packet,
-        Opcode universalOpcode)
-    {
-        System.Diagnostics.Debug.Assert(_sessionContext.IsBound, "generated dispatch reached before the session was bound");
-
-        try
-        {
-            // See WorldSocket.HandleGeneratedPacket: the reader must continue from where the
-            // WorldPacket left off, not from index 0.
-            var reader = new SpanPacketReader(packet.GetRemainingSpan());
-            thunk(ref reader, in _sessionContext);
-        }
-        catch (UnmappedOpcodeException unmapped)
-        {
-            Log.Print(LogType.Warn,
-                $"C P<S | Handling {universalOpcode} ({packet.GetOpcode()}): {unmapped.Message}");
-        }
-        catch (Exception handlerException)
-        {
-            byte[] raw = packet.GetData();
-            int size = (int)packet.GetSize();
-            int hexLen = System.Math.Min(1024, System.Math.Min(size, raw.Length));
-            string body = hexLen > 0 ? System.BitConverter.ToString(raw, 0, hexLen) : "<empty>";
-            Log.Print(LogType.Error,
-                $"C P<S | Unhandled exception in handler for {universalOpcode} ({packet.GetOpcode()}) " +
-                $"[size={size} dumped={hexLen}]{System.Environment.NewLine}bytes={body}{System.Environment.NewLine}{handlerException}");
-        }
-    }
-
     private void HandleAuthChallenge(WorldPacket packet)
     {
         if (LegacyVersion.Build >= ClientVersionBuild.V3_3_5a_12340)
@@ -746,7 +787,7 @@ public partial class WorldClient
         if (authClient == null)
         {
             Log.Print(LogType.Error, "WorldClient.SendAuthResponse: AuthClient was torn down before world auth.");
-            _isSuccessful = false;
+            _handshake.Refuse();
             return;
         }
 
@@ -805,9 +846,8 @@ public partial class WorldClient
     private void HandleAuthResponse(WorldPacket packet)
     {
         AuthResult result = (AuthResult)packet.ReadUInt8();
-        LastAuthResult = result;
 
-        if (_isSuccessful == null)
+        if (_handshake.IsPending)
         {
             uint billingTimeRemaining = packet.ReadUInt32();
             byte billingFlags = packet.ReadUInt8();
@@ -819,6 +859,14 @@ public partial class WorldClient
             }
         }
 
+        uint queuePosition = result == AuthResult.AUTH_WAIT_QUEUE ? packet.ReadUInt32() : 0;
+        ApplyAuthResult(result, queuePosition);
+    }
+
+    private void ApplyAuthResult(AuthResult result, uint queuePosition)
+    {
+        LastAuthResult = result;
+
         if (result == AuthResult.AUTH_OK)
         {
             WorldClientLogMessages.AuthenticationSucceeded(_melNet, _sourceFile, _netDirNone);
@@ -827,41 +875,57 @@ public partial class WorldClient
                 _queuePosition = 0;
                 GetSession().RealmSocket.SendAuthWaitQue(_queuePosition);
             }
-            _isSuccessful = true;
+            _handshake.Accept();
             StartKeepAliveTimer();
         }
         else if (result == AuthResult.AUTH_WAIT_QUEUE)
         {
-            _queuePosition = packet.ReadUInt32();
+            _queuePosition = queuePosition;
             WorldClientLogMessages.QueuePosition(_melNet, _sourceFile, _netDirNone, _queuePosition);
-            if (_isSuccessful != null && GetSession().RealmSocket != null)
+            if (!_handshake.IsPending && GetSession().RealmSocket != null)
                 GetSession().RealmSocket.SendAuthWaitQue(_queuePosition);
-            _isSuccessful = true;
+            _handshake.Accept();
         }
         else
         {
             WorldClientLogMessages.AuthenticationFailed(_melNet, _sourceFile, _netDirNone, result, (byte)result);
-            _isSuccessful = false;
+            _handshake.Refuse();
         }
     }
 
     public void SendPing(uint ping, uint latency)
     {
-        if (!IsConnected() || _isSuccessful == false)
+        if (!IsConnected() || _handshake.IsRefused)
             return;
 
+        Volatile.Write(ref _lastPingAt, Clock.GetTimestamp());
+
         WorldPacket packet = new WorldPacket(Opcode.CMSG_PING);
-        packet.WriteUInt32(ping);
-        packet.WriteUInt32(latency);
+        if (IsCataLegacy)
+        {
+            // 4.3.4 has the two the other way round (TrinityCore 4.3.4 WorldPackets::Auth::Ping).
+            // Written the 3.3.5a way, the keep-alive's serial, which has its top bit set, was
+            // taken for a latency of 2^31 ms; a server that stores the latency with the
+            // character then failed every save of it.
+            packet.WriteUInt32(latency);
+            packet.WriteUInt32(ping);
+        }
+        else
+        {
+            packet.WriteUInt32(ping);
+            packet.WriteUInt32(latency);
+        }
         SendPacket(packet);
     }
 
-    private void StartKeepAliveTimer()
+    internal void StartKeepAliveTimer()
     {
-        _keepAliveTimer = new Timer(SendKeepAlivePing, null, KeepAliveIntervalMs, KeepAliveIntervalMs);
+        Volatile.Write(ref _lastPingAt, Clock.GetTimestamp());
+        var interval = TimeSpan.FromMilliseconds(KeepAliveCheckMs);
+        _keepAliveTimer = Clock.CreateTimer(SendKeepAlivePing, null, interval, interval);
     }
 
-    private void StopKeepAliveTimer()
+    internal void StopKeepAliveTimer()
     {
         _keepAliveTimer?.Dispose();
         _keepAliveTimer = null;
@@ -869,6 +933,13 @@ public partial class WorldClient
 
     private void SendKeepAlivePing(object? state)
     {
+        // Legacy cores kick a player on the third gap in a row under 27 s between pings, and the
+        // client pings this connection every 30 s on a clock of its own (#575). A second 30 s series
+        // out of step with it makes every gap short, so this one only fills a silence. A gap that
+        // long resets the server's count, and while the client pings there is no such gap.
+        if (Clock.GetElapsedTime(Volatile.Read(ref _lastPingAt)).TotalMilliseconds < KeepAliveSilenceMs)
+            return;
+
         // Through the executor like any other work: a ping written from the timer thread would
         // interleave with whatever the owner is sending.
         var session = _globalSession;

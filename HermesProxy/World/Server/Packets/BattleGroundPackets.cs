@@ -295,10 +295,30 @@ public class BattlefieldStatusFailed : ServerPacket, ISpanWritable
     }
 
     public RideTicket Ticket = new();
-    public byte Unk;
     public ulong BattlefieldListId;
     public WowGuid128 ClientID = WowGuid128.Empty;
     public int Reason;
+}
+
+/// <summary>
+/// A queue entry taken off the client's list without an error (the modern SMSG_BATTLEFIELD_STATUS_NONE,
+/// 0x410003 on 4.4.2): the ride ticket alone, with the trailing flag of the 3.4.3 and later ticket.
+/// </summary>
+public sealed class BattlefieldStatusNone : ServerPacket
+{
+    public BattlefieldStatusNone() : base(Opcode.SMSG_BATTLEFIELD_STATUS) { }
+
+    public override void Write()
+    {
+        Ticket.Write(_worldPacket);
+        if (BattlefieldStatusFailed.HasTicketFlag)
+        {
+            _worldPacket.WriteBit(false);
+            _worldPacket.FlushBits();
+        }
+    }
+
+    public RideTicket Ticket = new();
 }
 
 public class BattlefieldStatusHeader
@@ -491,6 +511,42 @@ public class BattlegroundInit : ServerPacket, ISpanWritable
 
     public uint Milliseconds;
     public ushort BattlegroundPoints;
+}
+
+/// <summary>
+/// The countdown to a battle's start, shown as a bar at the top of the screen. Only a 4.3.4 server
+/// sends one, so the layout is the 4.4.2 client's: seconds as 64 bits around the type, then a
+/// player the server may name.
+/// </summary>
+public sealed class StartTimer : ServerPacket, ISpanWritable
+{
+    public StartTimer() : base(Opcode.SMSG_START_TIMER) { }
+
+    public override void Write()
+    {
+        _worldPacket.WriteInt64(TotalTime);
+        _worldPacket.WriteUInt32(Type);
+        _worldPacket.WriteInt64(TimeLeft);
+        _worldPacket.WriteBit(false); // has a player
+        _worldPacket.FlushBits();
+    }
+
+    public int MaxSize => 21; // 2 longs + uint + 1 byte for the bit
+
+    public int WriteToSpan(Span<byte> buffer)
+    {
+        var writer = new SpanPacketWriter(buffer);
+        writer.WriteInt64(TotalTime);
+        writer.WriteUInt32(Type);
+        writer.WriteInt64(TimeLeft);
+        writer.WriteBit(false);
+        writer.FlushBits();
+        return writer.Position;
+    }
+
+    public long TotalTime;
+    public uint Type;
+    public long TimeLeft;
 }
 
 public readonly record struct RequestBattlefieldStatus;
@@ -761,34 +817,80 @@ public class AreaSpiritHealerTime : ServerPacket, ISpanWritable
     public uint TimeLeft;
 }
 
-class PvPCredit : ServerPacket, ISpanWritable
+/// <summary>
+/// The honor a kill or a battleground gave: the honor before and after the kill's modifiers, who
+/// died and their rank. From 3.4.3 on a ForceHonorable bit follows (docs/protocol 3.4.3.54261 and
+/// 4.4.2.60895: one bit in byte 14, WowPacketParser 3.4.x/4.4.x); 1.14 and 2.5 end with the rank.
+/// </summary>
+sealed class PvPCredit : ServerPacket, ISpanWritable
 {
+    internal static readonly ServerPacketLayouts<ServerPacketLayout<PvPCredit>> Layouts = new(
+        (ClientVersionBuild.Zero, ClientVersionBuild.V3_4_3_54261, new RankLastLayout()),
+        (ClientVersionBuild.V3_4_3_54261, ClientVersionBuild.Zero, new ForceHonorableLayout()));
+
+    private static readonly ServerPacketLayout<PvPCredit> Layout = Layouts.ForRunningClient();
+
     public PvPCredit() : base(Opcode.SMSG_PVP_CREDIT) { }
 
-    public override void Write()
+    public override void Write() => Layout.Write(this, _worldPacket);
+
+    public int MaxSize => 12 + PackedGuidHelper.MaxPackedGuid128Size + 1; // 2 ints + GUID + uint + the bit's byte
+
+    public int WriteToSpan(Span<byte> buffer) => Layout.WriteToSpan(this, buffer);
+
+    /// <summary>1.14 and 2.5: the packet ends with the rank.</summary>
+    internal sealed class RankLastLayout : ServerPacketLayout<PvPCredit>
     {
-        _worldPacket.WriteInt32(OriginalHonor);
-        _worldPacket.WriteInt32(Honor);
-        _worldPacket.WritePackedGuid128(Target);
-        _worldPacket.WriteUInt32(Rank);
+        public override void Write(PvPCredit packet, WorldPacket data)
+        {
+            data.WriteInt32(packet.OriginalHonor);
+            data.WriteInt32(packet.Honor);
+            data.WritePackedGuid128(packet.Target);
+            data.WriteUInt32(packet.Rank);
+        }
+
+        public override int WriteToSpan(PvPCredit packet, Span<byte> buffer)
+        {
+            var writer = new SpanPacketWriter(buffer);
+            writer.WriteInt32(packet.OriginalHonor);
+            writer.WriteInt32(packet.Honor);
+            writer.WritePackedGuid128(packet.Target.Low, packet.Target.High);
+            writer.WriteUInt32(packet.Rank);
+            return writer.Position;
+        }
     }
 
-    public int MaxSize => 12 + PackedGuidHelper.MaxPackedGuid128Size; // 2 ints + GUID + uint
-
-    public int WriteToSpan(Span<byte> buffer)
+    /// <summary>3.4.3 and 4.4.2: the rank, then ForceHonorable in a byte of its own.</summary>
+    internal sealed class ForceHonorableLayout : ServerPacketLayout<PvPCredit>
     {
-        var writer = new SpanPacketWriter(buffer);
-        writer.WriteInt32(OriginalHonor);
-        writer.WriteInt32(Honor);
-        writer.WritePackedGuid128(Target.Low, Target.High);
-        writer.WriteUInt32(Rank);
-        return writer.Position;
+        public override void Write(PvPCredit packet, WorldPacket data)
+        {
+            data.WriteInt32(packet.OriginalHonor);
+            data.WriteInt32(packet.Honor);
+            data.WritePackedGuid128(packet.Target);
+            data.WriteUInt32(packet.Rank);
+            data.WriteBit(packet.ForceHonorable);
+            data.FlushBits();
+        }
+
+        public override int WriteToSpan(PvPCredit packet, Span<byte> buffer)
+        {
+            var writer = new SpanPacketWriter(buffer);
+            writer.WriteInt32(packet.OriginalHonor);
+            writer.WriteInt32(packet.Honor);
+            writer.WritePackedGuid128(packet.Target.Low, packet.Target.High);
+            writer.WriteUInt32(packet.Rank);
+            writer.WriteBit(packet.ForceHonorable);
+            writer.FlushBits();
+            return writer.Position;
+        }
     }
 
     public int OriginalHonor;
     public int Honor;
     public WowGuid128 Target;
     public uint Rank;
+    public bool ForceHonorable;
 }
 
 class PlayerSkinned : ServerPacket, ISpanWritable
@@ -812,4 +914,106 @@ class PlayerSkinned : ServerPacket, ISpanWritable
     }
 
     public bool FreeRepop;
+}
+
+/// <summary>
+/// Which kinds of PvP the server offers; the PvP window asks when it opens. 4.4.2 has ten bits,
+/// five of them for modes no 4.3.4 server has. 4.4.2 only.
+/// </summary>
+public sealed class PVPOptionsEnabled : ServerPacket
+{
+    public PVPOptionsEnabled() : base(Opcode.SMSG_PVP_OPTIONS_ENABLED) { }
+
+    public override void Write()
+    {
+        _worldPacket.WriteBit(RatedBattlegrounds);
+        _worldPacket.WriteBit(PugBattlegrounds);
+        _worldPacket.WriteBit(WargameBattlegrounds);
+        _worldPacket.WriteBit(WargameArenas);
+        _worldPacket.WriteBit(RatedArenas);
+        _worldPacket.WriteBit(false); // ArenaSkirmish
+        _worldPacket.WriteBit(false); // SoloShuffle
+        _worldPacket.WriteBit(false); // RatedSoloShuffle
+        _worldPacket.WriteBit(false); // BattlegroundBlitz
+        _worldPacket.WriteBit(false); // RatedBattlegroundBlitz
+        _worldPacket.FlushBits();
+    }
+
+    public bool RatedBattlegrounds;
+    public bool PugBattlegrounds;
+    public bool WargameBattlegrounds;
+    public bool WargameArenas;
+    public bool RatedArenas;
+}
+
+/// <summary>
+/// What a battleground or an arena pays, for the PvP window's C_PvP.Get*BGRewards. Each client
+/// reads its own set of rewards. Honor is in whole points here; each layout writes it in the unit
+/// its client reads.
+/// </summary>
+public sealed class RequestPvpRewardsResponse : ServerPacket
+{
+    internal static readonly ServerPacketLayouts<ServerPacketLayout<RequestPvpRewardsResponse>> Layouts = new(
+        (ClientVersionBuild.Zero, ClientVersionBuild.V4_4_2_60895, new WotLKClassicLayout()),
+        (ClientVersionBuild.V4_4_2_60895, ClientVersionBuild.Zero, new CataClassicLayout(VersionChecker.GetClientExpansionLevel(LegacyVersion.Build))));
+
+    private static readonly ServerPacketLayout<RequestPvpRewardsResponse> Layout = Layouts.ForRunningClient();
+
+    public RequestPvpRewardsResponse() : base(Opcode.SMSG_REQUEST_PVP_REWARDS_RESPONSE) { }
+
+    public override void Write() => Layout.Write(this, _worldPacket);
+
+    /// <summary>
+    /// 3.4.3 (handler rva 19b45d0): four rewards, the random battleground's win and loss and then the
+    /// holiday battleground's. A random win is a first or a later one as the server chose. The
+    /// client shows a tenth of the honor, rounded, and at least 1.
+    /// </summary>
+    internal sealed class WotLKClassicLayout : ServerPacketLayout<RequestPvpRewardsResponse>
+    {
+        private const int HonorScale = 10;
+
+        public override void Write(RequestPvpRewardsResponse packet, WorldPacket data)
+        {
+            packet.FirstRandomBGWinReward.Write(data, HonorScale);
+            packet.FirstRandomBGLossReward.Write(data, HonorScale);
+            packet.HolidayBGWinReward.Write(data, HonorScale);
+            packet.HolidayBGLossReward.Write(data, HonorScale);
+        }
+    }
+
+    /// <summary>
+    /// 4.4.2 (TrinityCore cata_classic RequestPvPRewardsResponse): eight rewards in this order,
+    /// conquest (390) in hundredths. The window shows a hundredth of the honor the getter gives it,
+    /// and the getter (rva 1e840c0) gives the honor as sent when the active expansion the proxy
+    /// announced is Cataclysm, but a tenth of it, rounded, below that: in front of a 3.3.5a server.
+    /// </summary>
+    internal sealed class CataClassicLayout(byte activeExpansionLevel) : ServerPacketLayout<RequestPvpRewardsResponse>
+    {
+        private const byte Cataclysm = 3;
+
+        private readonly int _honorScale = activeExpansionLevel < Cataclysm ? 1000 : 100;
+
+        public override void Write(RequestPvpRewardsResponse packet, WorldPacket data)
+        {
+            packet.FirstRandomBGWinReward.Write(data, _honorScale);
+            packet.FirstRandomBGLossReward.Write(data, _honorScale);
+            packet.NthRandomBGWinReward.Write(data, _honorScale);
+            packet.NthRandomBGLossReward.Write(data, _honorScale);
+            packet.RatedBGRewards.Write(data, _honorScale);
+            packet.Arena2v2Rewards.Write(data, _honorScale);
+            packet.Arena3v3Rewards.Write(data, _honorScale);
+            packet.Arena5v5Rewards.Write(data, _honorScale);
+        }
+    }
+
+    public LFGPlayerQuestReward FirstRandomBGWinReward;
+    public LFGPlayerQuestReward FirstRandomBGLossReward;
+    public LFGPlayerQuestReward NthRandomBGWinReward;
+    public LFGPlayerQuestReward NthRandomBGLossReward;
+    public LFGPlayerQuestReward RatedBGRewards;
+    public LFGPlayerQuestReward Arena2v2Rewards;
+    public LFGPlayerQuestReward Arena3v3Rewards;
+    public LFGPlayerQuestReward Arena5v5Rewards;
+    public LFGPlayerQuestReward HolidayBGWinReward;
+    public LFGPlayerQuestReward HolidayBGLossReward;
 }

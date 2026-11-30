@@ -99,42 +99,6 @@ public partial class ObjectUpdateBuilder
     private FieldVisibility FieldVisibilityFlags =>
         IsOwner ? FieldVisibility.Owner | FieldVisibility.PartyMember : FieldVisibility.None;
 
-    private bool IsGameObjectOwner
-    {
-        get
-        {
-            if (_realObjectType != ObjectTypeBCC.GameObject)
-                return false;
-            var createdBy = _updateData.GameObjectData?.CreatedBy;
-            if (createdBy is null)
-                return false;
-            var playerGuid = _gameState.CurrentPlayerGuid;
-            return createdBy.Value.GetCounter() == playerGuid.GetCounter() &&
-                   createdBy.Value.GetHighType() == playerGuid.GetHighType();
-        }
-    }
-
-    // Wire-format type mask sent in the SMSG_UPDATE_OBJECT header. The bit
-    // positions here are the protocol values, not the in-memory ObjectTypeMask
-    // enum values — they intentionally differ.
-    private static uint ConvertTypeMask(ObjectTypeMask mask)
-    {
-        uint result = 0;
-        if (mask.HasAnyFlag(ObjectTypeMask.Object))        result |= 0x0001;
-        if (mask.HasAnyFlag(ObjectTypeMask.Item))          result |= 0x0002;
-        if (mask.HasAnyFlag(ObjectTypeMask.Container))     result |= 0x0004;
-        if (mask.HasAnyFlag(ObjectTypeMask.Unit))          result |= 0x0020;
-        if (mask.HasAnyFlag(ObjectTypeMask.Player))        result |= 0x0040;
-        if (mask.HasAnyFlag(ObjectTypeMask.ActivePlayer))  result |= 0x0080;
-        if (mask.HasAnyFlag(ObjectTypeMask.GameObject))    result |= 0x0100;
-        if (mask.HasAnyFlag(ObjectTypeMask.DynamicObject)) result |= 0x0200;
-        if (mask.HasAnyFlag(ObjectTypeMask.Corpse))        result |= 0x0400;
-        if (mask.HasAnyFlag(ObjectTypeMask.AreaTrigger))   result |= 0x0800;
-        if (mask.HasAnyFlag(ObjectTypeMask.Sceneobject))   result |= 0x1000;
-        if (mask.HasAnyFlag(ObjectTypeMask.Conversation))  result |= 0x2000;
-        return result;
-    }
-
     private static byte ConvertTypeId(ObjectTypeBCC type) => type switch
     {
         ObjectTypeBCC.Object        => 0,
@@ -359,10 +323,10 @@ public partial class ObjectUpdateBuilder
         data.WriteBits((byte)moveSpline.SplineType, 2);
         var hasFadeObjectTime = data.WriteBit(false);
         data.WriteBits(moveSpline.SplineCount, 16);
-        data.WriteBit(false);
-        data.WriteBit(false);
-        data.WriteBit(false);
-        data.WriteBit(false);
+        data.WriteBit(false);                                       // HasSplineFilter
+        data.WriteBit(false);                                       // HasSpellEffectExtraData
+        var hasJumpExtraData = data.WriteBit(moveSpline.JumpGravity.HasValue);
+        data.WriteBit(false);                                       // HasAnimationTierTransition
         data.FlushBits();
 
         switch (moveSpline.SplineType)
@@ -390,6 +354,14 @@ public partial class ObjectUpdateBuilder
 
         foreach (var vec in moveSpline.SplinePoints)
             data.WriteVector3(vec);
+
+        // A leap's arc: without it the client draws a unit first seen in mid-leap on the ground.
+        if (hasJumpExtraData)
+        {
+            data.WriteFloat(moveSpline.JumpGravity!.Value);
+            data.WriteUInt32(moveSpline.JumpStartTime);
+            data.WriteUInt32(0);                                    // Duration (override)
+        }
     }
 
     // WriteCreateObjectData emitted by HermesProxy.SourceGen.ObjectUpdateBuilderGenerator
@@ -573,11 +545,14 @@ public partial class ObjectUpdateBuilder
 
     internal void WriteCreateUnitOwnerFloatPairs(WorldPacket data, UnitData src)
     {
-        // IF IsOwner: 10× (Float 0, Float 0). Generator wraps the call in if (IsOwner).
+        // IF IsOwner: 10× (PowerRegenFlatModifier, PowerRegenInterruptedFlatModifier). Generator
+        // wraps the call in if (IsOwner).
+        var flat = src.PowerRegenFlatModifier;
+        var interrupted = src.PowerRegenInterruptedFlatModifier;
         for (int j = 0; j < 10; j++)
         {
-            data.WriteFloat(0f);
-            data.WriteFloat(0f);
+            data.WriteFloat(j < flat.Length ? flat[j].GetValueOrDefault() : 0f);
+            data.WriteFloat(j < interrupted.Length ? interrupted[j].GetValueOrDefault() : 0f);
         }
     }
 
@@ -743,6 +718,10 @@ public partial class ObjectUpdateBuilder
         if (src.MaxPower.Length > maxLen) maxLen = src.MaxPower.Length;
         for (int pi = 0; pi < maxLen; pi++)
         {
+            if (pi < src.PowerRegenFlatModifier.Length && src.PowerRegenFlatModifier[pi].HasValue)
+                data.WriteFloat(src.PowerRegenFlatModifier[pi].Value);
+            if (pi < src.PowerRegenInterruptedFlatModifier.Length && src.PowerRegenInterruptedFlatModifier[pi].HasValue)
+                data.WriteFloat(src.PowerRegenInterruptedFlatModifier[pi].Value);
             if (pi < src.Power.Length && src.Power[pi].HasValue)
                 data.WriteInt32(src.Power[pi].Value);
             if (pi < src.MaxPower.Length && src.MaxPower[pi].HasValue)
@@ -794,19 +773,25 @@ public partial class ObjectUpdateBuilder
     // appearance copy, so stripping the flag should leave the clones rendering via their
     // own (already mage-shaped) DisplayID instead of invisible. Revisit if Mirror Image
     // visuals regress.
+    //
+    // It did: the client asks for a mirror image's look (CMSG_GET_MIRROR_IMAGE_DATA) when the
+    // bit is there, and only then, so without it the Mage's images were drawn as the bare race
+    // model. The Mage's Mirror Image keeps it; it is told apart by its entry.
     private const uint UNIT_FLAG2_CLONED = 0x00000010;
+    private const uint MageMirrorImageEntry = 31216;
     private uint SanitizeFlags2(uint flags2, WowGuid128? createdBy)
     {
         if ((flags2 & UNIT_FLAG2_CLONED) == 0)
             return flags2;
 
-        bool isCreature = _updateData.Guid.GetHighType() == HighGuidType.Creature;
-        uint outFlags = isCreature ? (flags2 & ~UNIT_FLAG2_CLONED) : flags2;
+        bool strip = _updateData.Guid.GetHighType() == HighGuidType.Creature
+            && _updateData.Guid.GetEntry() != MageMirrorImageEntry;
+        uint outFlags = strip ? (flags2 & ~UNIT_FLAG2_CLONED) : flags2;
 
         if (Framework.Logging.Log.IsTraceEnabled)
         {
             Framework.Logging.Log.Print(Framework.Logging.LogType.Trace,
-                $"[SanitizeFlags2] guid={_updateData.Guid} highType={_updateData.Guid.GetHighType()} in=0x{flags2:X8} out=0x{outFlags:X8} stripped={isCreature} createdBy={(createdBy?.ToString() ?? "null")}");
+                $"[SanitizeFlags2] guid={_updateData.Guid} highType={_updateData.Guid.GetHighType()} in=0x{flags2:X8} out=0x{outFlags:X8} stripped={strip} createdBy={(createdBy?.ToString() ?? "null")}");
         }
         return outFlags;
     }
@@ -1041,7 +1026,7 @@ public partial class ObjectUpdateBuilder
             data.WriteUInt32(_gameState.ActiveGlyphSlotIds[g]);
             data.WriteUInt32(_gameState.ActiveGlyphs[g]);
         }
-        data.WriteUInt8(_gameState.GlyphsEnabled);
+        data.WriteUInt8((byte)_gameState.GlyphsEnabled);
     }
 
     // NumStableSlots. A zero placeholder here makes every stable slot render locked even

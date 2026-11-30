@@ -36,19 +36,66 @@ public static partial class GameData
     private static BroadcastTextRegistry _broadcastTextRegistry = new([]);
     public static FrozenDictionary<uint, uint> ItemDisplayIdStore = FrozenDictionary<uint, uint>.Empty;
     public static FrozenDictionary<uint, uint> ItemDisplayIdToFileDataIdStore = FrozenDictionary<uint, uint>.Empty;
-    // (itemId, slot) -> baked-in V3_4_3.54261 ItemEffect.RecordID. Populated from
-    // CSV/Hotfix/ItemEffect3.csv (extracted from wago build 3.4.3.54261).
-    // When AddItemEffectRecord is asked to create a hotfix for an item already
-    // present in this lookup, it must reuse the baked-in RecordID so the V3_4_3
-    // client's pre-built ItemEffect-by-ParentItemID index points at our row.
-    public static FrozenDictionary<(uint itemId, byte slot), uint> V3_4_3ItemEffectRecordIdByItemSlot
+    // (itemId, slot) -> the ItemEffect.RecordID AddItemEffectRecord gives it, built by
+    // BuildItemEffectRecordIds; empty before 3.4.3. For an item and slot the running client's own
+    // table has, it is that row's id, so the client's pre-built ItemEffect-by-ParentItemID index
+    // points at our row. Every id in it is the same on every proxy run.
+    public static FrozenDictionary<(uint itemId, byte slot), uint> ItemEffectRecordIdByItemSlot
         = FrozenDictionary<(uint itemId, byte slot), uint>.Empty;
+    // Added to a 3.4.3 record id that a later client's own table uses for another row. The ids
+    // this gives are above every id of the client tables and below HotfixItemBegin, where
+    // AddItemEffectRecord starts the free ids for items neither table has.
+    internal const uint ItemEffectMovedRecordIdOffset = 1_000_000;
     public static FrozenDictionary<uint, ItemSpellsData> ItemSpellsDataStore = FrozenDictionary<uint, ItemSpellsData>.Empty;
-    public static Dictionary<uint, ItemRecord> ItemRecordsStore = [];
-    public static Dictionary<uint, ItemSparseRecord> ItemSparseRecordsStore = [];
+
+    // The item record stores below are loaded from the CSVs, and the Generate*UpdateIfNeeded
+    // family changes and adds rows when an item query answers differently, on whichever
+    // session's legacy thread got the answer (issue #355). The four that sessions read on their
+    // own paths, some on every update batch, are concurrent: a lookup costs what a Dictionary's
+    // does, where a lock around it cost 3-9 ns more (GameDataAccessBenchmarks).
+    public static ConcurrentDictionary<uint, ItemRecord> ItemRecordsStore = [];
+    public static ConcurrentDictionary<uint, ItemSparseRecord> ItemSparseRecordsStore = [];
+    public static ConcurrentDictionary<uint, ItemModifiedAppearance> ItemModifiedAppearanceStore = [];
+    // Item -> its first ItemModifiedAppearance row. Looked up for every item the player carries.
+    public static ConcurrentDictionary<uint, ItemModifiedAppearance> ItemModifiedAppearanceByItemStore = [];
+    // These two are walked whole, by display and by item and slot, and read almost only by the
+    // generators. A walk over a ConcurrentDictionary took the generators from 83 to 137 us an
+    // item, and is not in the order the rows were added, so they stay Dictionaries and every
+    // access holds ItemRecordLock.
     public static Dictionary<uint, ItemAppearance> ItemAppearanceStore = [];
-    public static Dictionary<uint, ItemModifiedAppearance> ItemModifiedAppearanceStore = [];
     public static Dictionary<uint, ItemEffect> ItemEffectStore = [];
+
+    /// <summary>
+    /// Held by the Generate*UpdateIfNeeded family for the whole of one generator, and for every
+    /// access to <see cref="ItemAppearanceStore"/> and <see cref="ItemEffectStore"/>.
+    /// </summary>
+    /// <remarks>
+    /// A generator checks a store, takes the first free record id and adds the record. Two
+    /// sessions in between each other's steps were handed the same id for different records, and
+    /// the second add threw (issue #355). The loaders run before any session and take no lock.
+    /// </remarks>
+    public static readonly System.Threading.Lock ItemRecordLock = new();
+
+    /// <summary>
+    /// Per item, the records the Generate*UpdateIfNeeded family made for it, as a client is sent
+    /// them. The session whose query made them sends them at once; any other session's client is
+    /// sent the same when the item reaches it, since its own query, if it makes one, finds the
+    /// stores up to date (issue #535). Written under <see cref="ItemRecordLock"/>.
+    /// </summary>
+    public static ConcurrentDictionary<uint, ItemRecordDelivery> ItemRecordDeliveries = [];
+
+    /// <summary>One hotfix message of an item's records, and whether a DB reply goes with it.</summary>
+    public readonly record struct ItemRecordMessage(HotfixRecord[] Records, bool WithDbReply);
+
+    /// <summary>
+    /// What a client is sent for one item. Replaced, never changed, when a later answer about the
+    /// item changes a record, so a session can tell by reference whether it has had this one.
+    /// </summary>
+    public sealed class ItemRecordDelivery(ItemRecordMessage[] messages)
+    {
+        public ItemRecordMessage[] Messages { get; } = messages;
+    }
+
     public static FrozenDictionary<uint, Battleground> Battlegrounds = FrozenDictionary<uint, Battleground>.Empty;
     // Dungeon and raid map -> its lowest difficulty and that difficulty's MaxPlayers, from
     // CSV/MapDifficulty{expansion}.csv. Maps not listed are continents, battlegrounds and arenas,
@@ -58,6 +105,10 @@ public static partial class GameData
     // Every (map, difficulty) row of the same file with its MaxPlayers, to tell whether an instance
     // has the heroic or 25-player difficulty the legacy server put the player in.
     public static FrozenDictionary<(uint MapId, uint DifficultyId), uint> InstanceDifficultySizes
+        = FrozenDictionary<(uint MapId, uint DifficultyId), uint>.Empty;
+    // The client's own reset period of each (map, difficulty) row, in seconds, for the calendar's
+    // raid resets. Rows that never reset are left out.
+    public static FrozenDictionary<(uint MapId, uint DifficultyId), uint> InstanceResetPeriods
         = FrozenDictionary<(uint MapId, uint DifficultyId), uint>.Empty;
 
     /// <summary>
@@ -103,11 +154,15 @@ public static partial class GameData
     public static FrozenDictionary<uint, ProximityAreaTrigger[]> AreaTriggerProximityByMap
         = FrozenDictionary<uint, ProximityAreaTrigger[]>.Empty;
     public static FrozenDictionary<uint, ChatChannel> ChatChannels = FrozenDictionary<uint, ChatChannel>.Empty;
-    public static Dictionary<uint, Dictionary<uint, byte>> ItemEffects = [];
+    // Item -> its on-use spells and their slots, from the item queries. An inner map is never
+    // changed once it is in the store (SaveItemEffectSlot replaces it), so a session can walk one
+    // while another session adds a slot.
+    public static ConcurrentDictionary<uint, Dictionary<uint, byte>> ItemEffects = [];
     // Maps a legacy (1.12) spell id to its modern client spell id, populated when an item-effect
     // divergence is detected (SoM 1.14.1+ renumbered some on-use spells like Diamond Flask).
     // Used to translate aura spell ids on the way out so the modern client recognizes the buff icon.
-    public static Dictionary<uint, uint> LegacyToModernSpellId = [];
+    // Written by any session, so concurrent like the template stores (issue #355).
+    public static ConcurrentDictionary<uint, uint> LegacyToModernSpellId = [];
     public static FrozenDictionary<uint, uint> ItemEnchantVisuals = FrozenDictionary<uint, uint>.Empty;
     public static FrozenDictionary<uint, uint> SpellVisuals = FrozenDictionary<uint, uint>.Empty;
     public static FrozenDictionary<uint, uint> SpellXSpellVisualToSpellVisual = FrozenDictionary<uint, uint>.Empty;
@@ -117,7 +172,7 @@ public static partial class GameData
     public static FrozenDictionary<uint, uint> Gems = FrozenDictionary<uint, uint>.Empty;
     // BarberShopStyle.dbc, keyed by PackBarberShopStyleKey(type, race, sex, data). The legacy
     // barber validates the row ids the client sends against its own DBC, so the proxy has to
-    // turn the modern choice values back into row ids. See CSV/BarberShopStyle3.csv.
+    // turn the modern choice values back into row ids. See CSV/BarberShopStyle*.csv.
     public static FrozenDictionary<uint, uint> BarberShopStyles = FrozenDictionary<uint, uint>.Empty;
     public static FrozenDictionary<ushort, uint> GlyphSpellById = FrozenDictionary<ushort, uint>.Empty;
     public static FrozenSet<int> Heirlooms = FrozenSet<int>.Empty;
@@ -137,6 +192,7 @@ public static partial class GameData
     public static FrozenSet<uint> MountAuras = FrozenSet<uint>.Empty;
     public static FrozenSet<uint> NextMeleeSpells = FrozenSet<uint>.Empty;
     public static FrozenSet<uint> AutoRepeatSpells = FrozenSet<uint>.Empty;
+    public static FrozenSet<uint> CooldownOnEventSpells = FrozenSet<uint>.Empty;
     public static FrozenSet<uint> AuraSpells = FrozenSet<uint>.Empty;
     public static FrozenSet<uint> PassiveSpells = FrozenSet<uint>.Empty;
     public static FrozenDictionary<uint, int> AuraDurations = FrozenDictionary<uint, int>.Empty;
@@ -149,16 +205,18 @@ public static partial class GameData
     public static FrozenDictionary<uint /*questId*/, uint /*questBit*/> QuestBits = FrozenDictionary<uint, uint>.Empty;
     public static FrozenDictionary<int /*worldMapAreaId (legacy 3.3.5a)*/, int /*uiMapId (modern build)*/> WorldMapAreaIDToUiMapID = FrozenDictionary<int, int>.Empty;
 
-    // From Server
-    public static Dictionary<uint, ItemTemplate> ItemTemplates = [];
-    public static Dictionary<uint, CreatureTemplate> CreatureTemplates = [];
-    public static Dictionary<uint, QuestTemplate> QuestTemplates = [];
-    public static Dictionary<uint, string> ItemNames = [];
+    // From Server. Written by whichever session's legacy thread gets the answer and read by every
+    // session, which a session's executor does not serialise: two clients loading the same area
+    // corrupted a plain Dictionary here (issue #355).
+    public static ConcurrentDictionary<uint, ItemTemplate> ItemTemplates = [];
+    public static ConcurrentDictionary<uint, CreatureTemplate> CreatureTemplates = [];
+    public static ConcurrentDictionary<uint, QuestTemplate> QuestTemplates = [];
+    public static ConcurrentDictionary<uint, string> ItemNames = [];
 
     #region GettersAndSetters
     public static void StoreItemName(uint entry, string name)
     {
-        CollectionsMarshal.GetValueRefOrAddDefault(ItemNames, entry, out _) = name;
+        ItemNames[entry] = name;
     }
 
     public static string GetItemName(uint entry)
@@ -175,7 +233,7 @@ public static partial class GameData
 
     public static void StoreItemTemplate(uint entry, ItemTemplate template)
     {
-        CollectionsMarshal.GetValueRefOrAddDefault(ItemTemplates, entry, out _) = template;
+        ItemTemplates[entry] = template;
     }
 
     public static ItemTemplate? GetItemTemplate(uint entry)
@@ -186,9 +244,52 @@ public static partial class GameData
         return null;
     }
 
+    /// <summary>
+    /// An item's base level and where it is worn: as the server described it when it did, else
+    /// from the client's own item data.
+    /// </summary>
+    public static bool TryGetItemLevel(uint entry, out InventoryType inventoryType, out uint itemLevel)
+    {
+        if (ItemTemplates.TryGetValue(entry, out var template))
+        {
+            inventoryType = (InventoryType)template.InventoryType;
+            itemLevel = template.ItemLevel;
+            return true;
+        }
+        if (ItemSparseRecordsStore.TryGetValue(entry, out var row))
+        {
+            inventoryType = (InventoryType)row.InventoryType;
+            itemLevel = row.ItemLevel;
+            return true;
+        }
+        inventoryType = InventoryType.NonEquip;
+        itemLevel = 0;
+        return false;
+    }
+
+    /// <summary>
+    /// A weapon's attack delay in milliseconds, 0 for an item without one: as the server
+    /// described it when it did, else from the client's own item data.
+    /// </summary>
+    public static bool TryGetItemDelay(uint entry, out uint delay)
+    {
+        if (ItemTemplates.TryGetValue(entry, out var template))
+        {
+            delay = template.Delay;
+            return true;
+        }
+        if (ItemSparseRecordsStore.TryGetValue(entry, out var row))
+        {
+            delay = row.Delay;
+            return true;
+        }
+        delay = 0;
+        return false;
+    }
+
     public static void StoreQuestTemplate(uint entry, QuestTemplate template)
     {
-        CollectionsMarshal.GetValueRefOrAddDefault(QuestTemplates, entry, out _) = template;
+        QuestTemplates[entry] = template;
     }
 
     public static QuestTemplate? GetQuestTemplate(uint entry)
@@ -196,20 +297,6 @@ public static partial class GameData
         QuestTemplate? data;
         if (QuestTemplates.TryGetValue(entry, out data))
             return data;
-        return null;
-    }
-
-    public static QuestObjective? GetQuestObjectiveForItem(uint entry)
-    {
-        foreach (var quest in QuestTemplates)
-        {
-            foreach (var objective in quest.Value.Objectives)
-            {
-                if (objective.ObjectID == entry &&
-                    objective.Type == QuestObjectiveType.Item)
-                    return objective;
-            }
-        }
         return null;
     }
 
@@ -222,7 +309,7 @@ public static partial class GameData
     }
     public static void StoreCreatureTemplate(uint entry, CreatureTemplate template)
     {
-        CollectionsMarshal.GetValueRefOrAddDefault(CreatureTemplates, entry, out _) = template;
+        CreatureTemplates[entry] = template;
     }
 
     public static CreatureTemplate? GetCreatureTemplate(uint entry)
@@ -252,23 +339,14 @@ public static partial class GameData
 
     public static ItemAppearance? GetItemAppearanceByDisplayId(uint displayId)
     {
-        foreach (var item in ItemAppearanceStore)
+        lock (ItemRecordLock)
         {
-            if (item.Value.ItemDisplayInfoID == (int)displayId)
-                return item.Value;
+            foreach (var item in ItemAppearanceStore)
+            {
+                if (item.Value.ItemDisplayInfoID == (int)displayId)
+                    return item.Value;
+            }
         }
-        return null;
-    }
-
-    public static ItemAppearance? GetItemAppearanceByItemId(uint itemId)
-    {
-        ItemModifiedAppearance? modAppearance = GetItemModifiedAppearanceByItemId(itemId);
-        if (modAppearance == null)
-            return null;
-
-        ItemAppearance? data;
-        if (ItemAppearanceStore.TryGetValue((uint)modAppearance.ItemAppearanceID, out data))
-            return data;
         return null;
     }
 
@@ -280,36 +358,21 @@ public static partial class GameData
         return 0;
     }
 
-    public static ItemModifiedAppearance? GetItemModifiedAppearanceByDisplayId(uint displayId)
-    {
-        ItemAppearance? appearance = GetItemAppearanceByDisplayId(displayId);
-        if (appearance != null)
-        {
-            foreach (var item in ItemModifiedAppearanceStore)
-            {
-                if (item.Value.ItemAppearanceID == appearance.Id)
-                    return item.Value;
-            }
-        }
-        return null;
-    }
+    public static ItemModifiedAppearance? GetItemModifiedAppearance(uint id)
+        => ItemModifiedAppearanceStore.TryGetValue(id, out var appearance) ? appearance : null;
 
     public static ItemModifiedAppearance? GetItemModifiedAppearanceByItemId(uint itemId)
-    {
-        foreach (var item in ItemModifiedAppearanceStore)
-        {
-            if (item.Value.ItemID == (int)itemId)
-                return item.Value;
-        }
-        return null;
-    }
+        => ItemModifiedAppearanceByItemStore.TryGetValue(itemId, out var appearance) ? appearance : null;
 
     public static ItemEffect? GetItemEffectByItemId(uint itemId, byte slot)
     {
-        foreach (var item in ItemEffectStore)
+        lock (ItemRecordLock)
         {
-            if (item.Value.ParentItemID == itemId && item.Value.LegacySlotIndex == slot)
-                return item.Value;
+            foreach (var item in ItemEffectStore)
+            {
+                if (item.Value.ParentItemID == itemId && item.Value.LegacySlotIndex == slot)
+                    return item.Value;
+            }
         }
         return null;
     }
@@ -320,13 +383,16 @@ public static partial class GameData
     {
         spellId = 0;
         ItemEffect? best = null;
-        foreach (var item in ItemEffectStore)
+        lock (ItemRecordLock)
         {
-            var effect = item.Value;
-            if (effect.ParentItemID != (int)itemId || effect.TriggerType != 0 || effect.SpellID <= 0)
-                continue;
-            if (best == null || effect.LegacySlotIndex < best.LegacySlotIndex)
-                best = effect;
+            foreach (var item in ItemEffectStore)
+            {
+                var effect = item.Value;
+                if (effect.ParentItemID != (int)itemId || effect.TriggerType != 0 || effect.SpellID <= 0)
+                    continue;
+                if (best == null || effect.LegacySlotIndex < best.LegacySlotIndex)
+                    best = effect;
+            }
         }
         if (best == null)
             return false;
@@ -357,23 +423,23 @@ public static partial class GameData
 
     public static void SaveItemEffectSlot(uint itemId, uint spellId, byte slot)
     {
-        ref var innerDict = ref CollectionsMarshal.GetValueRefOrAddDefault(ItemEffects, itemId, out bool exists);
-        if (!exists)
-            innerDict = [];
-
-        var dict = innerDict!;
-        CollectionsMarshal.GetValueRefOrAddDefault(dict, spellId, out _) = slot;
+        // A slot goes into a copy of the item's map, never into the map in the store. The same
+        // answer again, which is what every later session's query gets, keeps the map as it is.
+        ItemEffects.AddOrUpdate(itemId,
+            static (_, added) => new Dictionary<uint, byte> { [added.SpellId] = added.Slot },
+            static (_, map, added) =>
+            {
+                if (map.TryGetValue(added.SpellId, out byte known) && known == added.Slot)
+                    return map;
+                return new Dictionary<uint, byte>(map) { [added.SpellId] = added.Slot };
+            },
+            (SpellId: spellId, Slot: slot));
     }
 
     public static byte GetItemEffectSlot(uint itemId, uint spellId)
     {
-        ref var innerDict = ref CollectionsMarshal.GetValueRefOrNullRef(ItemEffects, itemId);
-        if (!Unsafe.IsNullRef(ref innerDict))
-        {
-            ref var slot = ref CollectionsMarshal.GetValueRefOrNullRef(innerDict, spellId);
-            if (!Unsafe.IsNullRef(ref slot))
-                return slot;
-        }
+        if (ItemEffects.TryGetValue(itemId, out var slots) && slots.TryGetValue(spellId, out byte slot))
+            return slot;
         return 0;
     }
 
@@ -482,16 +548,6 @@ public static partial class GameData
     {
         if (BarberShopStyles.TryGetValue(PackBarberShopStyleKey(type, (byte)race, (byte)sex, data), out uint id))
             return id;
-        return 0;
-    }
-
-    public static uint GetEnchantIdFromGem(uint itemId)
-    {
-        foreach (var itr in Gems)
-        {
-            if (itr.Value == itemId)
-                return itr.Key;
-        }
         return 0;
     }
 
@@ -621,16 +677,6 @@ public static partial class GameData
         return false;
     }
 
-    /// returns 0 when unknown
-    public static int GetFactionByRace(Race race)
-    {
-        if (IsAllianceRace(race))
-            return 1;
-        if (IsHordeRace(race))
-            return 2;
-        return 0;
-    }
-
     public static BroadcastText? GetBroadcastText(uint entry)
         => _broadcastTextRegistry.Get(entry);
 
@@ -692,6 +738,11 @@ public static partial class GameData
 
     private static int EstimateRowCount<[DynamicallyAccessedMembers(RowMembers)] T>(string path) => EstimateRowCount(path, EstimateAvgBytesPerRow<T>());
 
+    // A concurrent item record store sized for its CSV. Grown row by row instead, it leaves about
+    // three times its final size behind as garbage (GameDataStoreBuildBenchmarks).
+    private static ConcurrentDictionary<uint, T> NewItemRecordStore<[DynamicallyAccessedMembers(RowMembers)] T>(string path)
+        => new(Environment.ProcessorCount, EstimateRowCount<T>(path));
+
     public static void LoadEverything()
     {
         long startTime = Stopwatch.GetTimestamp();
@@ -716,7 +767,6 @@ public static partial class GameData
             LoadCurrencyTypes,
             LoadChatChannels,
             LoadItemEnchantVisuals,
-            LoadSpellVisuals,
             LoadLearnSpells,
             LoadTotemSpells,
             LoadGems,
@@ -738,6 +788,7 @@ public static partial class GameData
             LoadMountAuras,
             LoadMeleeSpells,
             LoadAutoRepeatSpells,
+            LoadCooldownOnEventSpells,
             LoadAuraSpells,
             LoadPassiveSpells,
             LoadAuraDurations,
@@ -745,6 +796,7 @@ public static partial class GameData
             LoadTaxiPathNodesGraph,
             LoadQuestBits,
             LoadWorldMapAreaIDToUiMapID,
+            LoadFactionReputation,
             LoadHotfixes
         );
 
@@ -885,7 +937,7 @@ public static partial class GameData
         }
 
         using var reader = Sep.Reader(o => o with { HasHeader = true }).FromFile(path);
-        var dict = new Dictionary<uint, ItemRecord>(EstimateRowCount<ItemRecord>(path));
+        ItemRecordsStore = NewItemRecordStore<ItemRecord>(path);
 
         foreach (var row in reader)
         {
@@ -929,7 +981,7 @@ public static partial class GameData
             item.MaxDamage[3] = ushort.Parse(row[36].Span);
             item.MaxDamage[4] = ushort.Parse(row[37].Span);
 
-            ItemRecordsStore.Add((uint)item.Id, item);
+            ItemRecordsStore.TryAdd((uint)item.Id, item);
         }
     }
 
@@ -946,6 +998,7 @@ public static partial class GameData
         }
 
         using var reader = Sep.Reader(o => o with { HasHeader = true, Unescape = true }).FromFile(path);
+        ItemSparseRecordsStore = NewItemRecordStore<ItemSparseRecord>(path);
         foreach (var row in reader)
         {
 
@@ -1077,7 +1130,7 @@ public static partial class GameData
             item.StatValue[8] = short.Parse(row[124].Span);
             item.StatValue[9] = short.Parse(row[125].Span);
             item.RequiredLevel = sbyte.Parse(row[126].Span);
-            ItemSparseRecordsStore.Add((uint)item.Id, item);
+            ItemSparseRecordsStore.TryAdd((uint)item.Id, item);
         }
     }
 
@@ -1120,7 +1173,8 @@ public static partial class GameData
         }
 
         using var reader = Sep.Reader(o => o with { HasHeader = true }).FromFile(path);
-        ItemModifiedAppearanceStore = new Dictionary<uint, ItemModifiedAppearance>(EstimateRowCount<ItemModifiedAppearance>(path));
+        ItemModifiedAppearanceStore = NewItemRecordStore<ItemModifiedAppearance>(path);
+        ItemModifiedAppearanceByItemStore = NewItemRecordStore<ItemModifiedAppearance>(path);
         foreach (var row in reader)
         {
             ItemModifiedAppearance modifiedAppearance = new ItemModifiedAppearance();
@@ -1130,7 +1184,8 @@ public static partial class GameData
             modifiedAppearance.ItemAppearanceID = int.Parse(row[3].Span);
             modifiedAppearance.OrderIndex = int.Parse(row[4].Span);
             modifiedAppearance.TransmogSourceTypeEnum = int.Parse(row[5].Span);
-            ItemModifiedAppearanceStore.Add((uint)modifiedAppearance.Id, modifiedAppearance);
+            ItemModifiedAppearanceStore.TryAdd((uint)modifiedAppearance.Id, modifiedAppearance);
+            ItemModifiedAppearanceByItemStore.TryAdd((uint)modifiedAppearance.ItemID, modifiedAppearance);
         }
     }
 
@@ -1214,22 +1269,62 @@ public static partial class GameData
         ItemDisplayIdToFileDataIdStore = dict.ToFrozenDictionary();
     }
 
-    // Builds a (itemId, slot) -> baked-in V3_4_3.54261 ItemEffect.RecordID lookup
-    // from CSV/Hotfix/ItemEffect3.csv (extracted directly from wago.tools for build
-    // 3.4.3.54261). Used by AddItemEffectRecord to keep our hotfix RecordID aligned
-    // with the slot the V3_4_3 client's pre-built ItemEffect-by-ParentItemID index
-    // already points at — INSERT at a fresh ID (whether 1 or HotfixItemBegin+) does
-    // not extend that index, so the tooltip "Use:" line stays blank even when the
-    // hotfix bytes are byte-perfect (observed for items 38607 and 41751).
-    public static void LoadV3_4_3ItemEffectLookup()
+    // Builds the (itemId, slot) -> ItemEffect.RecordID lookup AddItemEffectRecord uses. It keeps
+    // our hotfix RecordID aligned with the slot the client's pre-built ItemEffect-by-ParentItemID
+    // index already points at — INSERT at a fresh ID (whether 1 or HotfixItemBegin+) does not
+    // extend that index, so the tooltip "Use:" line stays blank even when the hotfix bytes are
+    // byte-perfect (observed on 3.4.3 for items 38607 and 41751).
+    public static void LoadItemEffectRecordIds()
     {
-        var path = Path.Combine("CSV", "Hotfix", "ItemEffect3.csv");
-        if (!File.Exists(path))
+        ItemEffectRecordIdByItemSlot = BuildItemEffectRecordIds(ModernVersion.ExpansionVersion);
+        Log.Print(LogType.Server,
+            $"LoadItemEffectRecordIds: loaded {ItemEffectRecordIdByItemSlot.Count} (itemId, slot) -> RecordID entries.");
+    }
+
+    /// <summary>
+    /// The record id <see cref="AddItemEffectRecord"/> gives an item and slot on a client of
+    /// <paramref name="expansion"/>. A client keeps the records it is sent in its hotfix cache, so
+    /// every id here is the same on every proxy run, whatever order the items come in:
+    /// <list type="number">
+    /// <item>the client's own row for the item and slot;</item>
+    /// <item>otherwise 3.4.3's id for it, when the client's table has no row with that id;</item>
+    /// <item>otherwise 3.4.3's id plus <see cref="ItemEffectMovedRecordIdOffset"/>, since the
+    /// client has that id for another row (on 4.4.2, often another slot of the same item).</item>
+    /// </list>
+    /// An item and slot that neither table has is left out, and gets a free id.
+    /// </summary>
+    internal static FrozenDictionary<(uint itemId, byte slot), uint> BuildItemEffectRecordIds(byte expansion)
+    {
+        const byte wotlkClassic = 3;
+
+        var own = ParseItemEffectRecordIds(expansion);
+        if (expansion <= wotlkClassic)
+            return own;
+
+        var ownRecordIds = own.Values.ToHashSet();
+        var ids = new Dictionary<(uint, byte), uint>(own);
+        foreach (var (itemSlot, wotlkRecordId) in ParseItemEffectRecordIds(wotlkClassic))
         {
-            Log.Print(LogType.Server,
-                $"LoadV3_4_3ItemEffectLookup: {path} not found — Item* hotfix RecordID alignment disabled.");
-            return;
+            if (ids.ContainsKey(itemSlot))
+                continue;
+            ids[itemSlot] = ownRecordIds.Contains(wotlkRecordId)
+                ? ItemEffectMovedRecordIdOffset + wotlkRecordId
+                : wotlkRecordId;
         }
+        return ids.ToFrozenDictionary();
+    }
+
+    /// <summary>
+    /// The (itemId, slot) -> record id lookup of one expansion's client, from the same
+    /// <c>CSV/ItemEffect{expansion}.csv</c> that <see cref="LoadItemEffect"/> loads. Record ids
+    /// are build-specific: the 4.4.2 client uses many of 3.4.3's ids for another slot of the same
+    /// item, so a lookup from another build's table would overwrite that row (#187).
+    /// </summary>
+    internal static FrozenDictionary<(uint itemId, byte slot), uint> ParseItemEffectRecordIds(byte expansion)
+    {
+        var path = Path.Combine("CSV", $"ItemEffect{expansion}.csv");
+        if (!File.Exists(path))
+            return FrozenDictionary<(uint itemId, byte slot), uint>.Empty;
 
         using var reader = Sep.Reader(o => o with { HasHeader = true }).FromFile(path);
         var dict = new Dictionary<(uint, byte), uint>(EstimateRowCount(path, 50));
@@ -1240,9 +1335,7 @@ public static partial class GameData
             uint itemId   = uint.Parse(row[9].Span);   // ParentItemID
             dict[(itemId, slot)] = recordId;
         }
-        V3_4_3ItemEffectRecordIdByItemSlot = dict.ToFrozenDictionary();
-        Log.Print(LogType.Server,
-            $"LoadV3_4_3ItemEffectLookup: loaded {V3_4_3ItemEffectRecordIdByItemSlot.Count} (itemId, slot) -> RecordID entries.");
+        return dict.ToFrozenDictionary();
     }
 
     public static void LoadAreaTriggerRemap()
@@ -1371,7 +1464,33 @@ public static partial class GameData
         {
             DefaultInstanceDifficulty = ParseMapDifficulties(path);
             InstanceDifficultySizes = ParseMapDifficultySizes(path);
+            InstanceResetPeriods = ParseMapResetPeriods(path);
         }
+    }
+
+    /// <summary>
+    /// MapDifficulty's ResetInterval as seconds: a day, a week, three days (the 20-player raids)
+    /// and five days (the 40-player Onyxia).
+    /// </summary>
+    public static FrozenDictionary<(uint MapId, uint DifficultyId), uint> ParseMapResetPeriods(string path)
+    {
+        using var reader = Sep.Reader(o => o with { HasHeader = true }).FromFile(path);
+        var dict = new Dictionary<(uint MapId, uint DifficultyId), uint>();
+
+        foreach (var row in reader)
+        {
+            uint seconds = row[3].Parse<uint>() switch
+            {
+                1 => 86400,
+                2 => 7 * 86400,
+                3 => 3 * 86400,
+                4 => 5 * 86400,
+                _ => 0,
+            };
+            if (seconds != 0)
+                dict[(uint.Parse(row[0].Span), uint.Parse(row[1].Span))] = seconds;
+        }
+        return dict.ToFrozenDictionary();
     }
 
     public static FrozenDictionary<(uint MapId, uint DifficultyId), uint> ParseMapDifficultySizes(string path)
@@ -1452,16 +1571,18 @@ public static partial class GameData
         ItemEnchantVisuals = dict.ToFrozenDictionary();
     }
 
-    public static void LoadSpellVisuals()
+    /// <summary>
+    /// Reads one SpellVisuals CSV: spell → SpellXSpellVisual. Returns it rather than storing it,
+    /// because <see cref="LoadSpellVisuals"/> is the only writer of <see cref="SpellVisuals"/>.
+    /// </summary>
+    internal static FrozenDictionary<uint, uint> ParseSpellVisuals(string path)
     {
-        var path = Path.Combine("CSV", $"SpellVisuals{ModernVersion.ExpansionVersion}.csv");
-
         if (!File.Exists(path))
         {
             // Not shipped for this build: either the client's own DB2 already carries these
             // rows, or the table has no overrides for this expansion. Nothing to load.
             // See scripts/compare-hotfix-csv.py.
-            return;
+            return FrozenDictionary<uint, uint>.Empty;
         }
 
         using var reader = Sep.Reader(o => o with { HasHeader = true }).FromFile(path);
@@ -1473,7 +1594,7 @@ public static partial class GameData
             uint visualId = uint.Parse(row[1].Span);
             dict.Add(spellId, visualId);
         }
-        SpellVisuals = dict.ToFrozenDictionary();
+        return dict.ToFrozenDictionary();
     }
 
     public static void LoadLearnSpells()
@@ -1528,15 +1649,16 @@ public static partial class GameData
         TotemSpells = dict.ToFrozenDictionary();
     }
 
-    // BarberShopStyle.dbc (3.3.5a). Extracted from the WotLK client data the legacy backend
-    // itself loads, so the row ids match what the server validates against. Barber shops only
-    // exist from 3.0.2 on, so the table ships for the WotLK build alone.
+    // BarberShopStyle.dbc of the legacy server (3.3.5a, 4.3.4), extracted from the client data
+    // the backend itself loads, so the row ids match what the server validates against. Barber
+    // shops exist from 3.0.2 on, and on the modern clients from 3.4.3. Keyed by the modern build
+    // alone, a 4.4.2 client had no table and every change was refused before it left the proxy.
     public static void LoadBarberShopStyles()
     {
-        if (ModernVersion.ExpansionVersion != 3)
+        if (ModernVersion.ExpansionVersion < 3 || LegacyVersion.ExpansionVersion < 3)
             return;
 
-        var path = Path.Combine("CSV", "BarberShopStyle3.csv");
+        var path = Path.Combine("CSV", $"BarberShopStyle{LegacyVersion.ExpansionVersion}.csv");
 
         if (!File.Exists(path))
             return;
@@ -1571,6 +1693,12 @@ public static partial class GameData
             return;
         }
 
+        Gems = ReadGems(path).ToFrozenDictionary();
+    }
+
+    /// <summary>Parses a Gems*.csv: gem enchantment id → gem item id.</summary>
+    internal static Dictionary<uint, uint> ReadGems(string path)
+    {
         using var reader = Sep.Reader(o => o with { HasHeader = true }).FromFile(path);
         var dict = new Dictionary<uint, uint>(EstimateRowCount(path, 20));
 
@@ -1580,7 +1708,7 @@ public static partial class GameData
             uint itemId = uint.Parse(row[1].Span);
             dict.Add(enchantId, itemId);
         }
-        Gems = dict.ToFrozenDictionary();
+        return dict;
     }
 
     // GlyphProperties.dbc — maps GlyphID (row ID, what 3.3.5a sends in PLAYER_FIELD_GLYPHS_*
@@ -2021,6 +2149,21 @@ public static partial class GameData
         }
         AutoRepeatSpells = set.ToFrozenSet();
     }
+
+    public static void LoadCooldownOnEventSpells()
+    {
+        var path = Path.Combine("CSV", $"CooldownOnEventSpells{ModernVersion.ExpansionVersion}.csv");
+
+        if (!File.Exists(path))
+            return;
+
+        using var reader = Sep.Reader(o => o with { HasHeader = true }).FromFile(path);
+        var set = new HashSet<uint>(EstimateRowCount(path, 8));
+        foreach (var row in reader)
+            set.Add(uint.Parse(row[0].Span));
+        CooldownOnEventSpells = set.ToFrozenSet();
+    }
+
     public static void LoadAuraSpells()
     {
         var path = Path.Combine("CSV", $"AuraSpells{LegacyVersion.ExpansionVersion}.csv");
@@ -2302,6 +2445,35 @@ public static partial class GameData
     public static int GetUiMapId(int worldMapAreaId) =>
         WorldMapAreaIDToUiMapID.TryGetValue(worldMapAreaId, out int uiMapId) ? uiMapId : worldMapAreaId;
 
+    /// <summary>
+    /// Faction id by reputation list index, from the client's Faction table. Legacy servers name a
+    /// reputation by its list index; from 4.4.2 the client names it by faction id. Empty for
+    /// builds without the file, which do not need it.
+    /// </summary>
+    public static int[] FactionIdByReputationIndex = [];
+
+    public static void LoadFactionReputation()
+    {
+        var path = Path.Combine("CSV", $"FactionReputation{ModernVersion.ExpansionVersion}.csv");
+        if (!File.Exists(path))
+            return;
+
+        using var reader = Sep.Reader(o => o with { HasHeader = true }).FromFile(path);
+
+        Dictionary<int, int> byIndex = [];
+        foreach (var row in reader)
+            byIndex[int.Parse(row[1].Span)] = int.Parse(row[0].Span);
+
+        int[] table = new int[byIndex.Count == 0 ? 0 : byIndex.Keys.Max() + 1];
+        foreach (var (index, factionId) in byIndex)
+            table[index] = factionId;
+        FactionIdByReputationIndex = table;
+    }
+
+    /// <summary>The faction id for a reputation list index, or 0 when the client has none.</summary>
+    public static int GetFactionIdForReputationIndex(int index) =>
+        (uint)index < (uint)FactionIdByReputationIndex.Length ? FactionIdByReputationIndex[index] : 0;
+
     #endregion
     #region HotFixes
     // Stores
@@ -2330,6 +2502,108 @@ public static partial class GameData
     public const uint HotfixCreatureDisplayInfoOptionBegin = 2_900_000;
     public const uint HotfixChrCustomizationChoiceBegin = 3_000_000;
     public const uint HotfixChrCustomizationOptionBegin = 3_100_000;
+    public const uint HotfixItemExtendedCostBegin = 3_200_000;
+    public const uint HotfixCurrencyTypesBegin = 3_300_000;
+    public const uint HotfixGlobalStringsBegin = 3_400_000;
+
+    // Each table's push ids lie in a window of this size from its Hotfix*Begin.
+    internal const uint HotfixIdRangeSize = 100_000;
+
+    /// <summary>
+    /// The push id of a table's record, from the record's own id. A client keeps the hotfixes it
+    /// was sent under their push ids and asks again only for ids it lacks or whose unique id has
+    /// changed, so a record keeps its push id whatever rows the CSV around it has or which server
+    /// the client plays on. A row's position in the CSV gave the same push id to another record
+    /// whenever the shipped rows changed, or a 4.4.2 client moved between a 3.3.5a and a 4.3.4
+    /// server, which ship different ItemExtendedCost rows.
+    /// </summary>
+    internal static uint HotfixIdForRecord(uint begin, uint recordId, DB2Hash table)
+    {
+        if (recordId >= HotfixIdRangeSize)
+            throw new InvalidDataException(
+                $"{table} record {recordId} does not fit the {HotfixIdRangeSize} push ids from {begin}.");
+        return begin + recordId;
+    }
+
+    /// <summary>
+    /// Gives every record loaded from CSV a unique id made from its content, the value the
+    /// client checks its cached copy against. It used to be the push id, so a push id that came
+    /// to name other content left the client on its cached copy without asking. Run once the
+    /// loaders are done; records made at runtime keep their push id.
+    /// </summary>
+    internal static void AssignContentUniqueIds(
+        ConcurrentDictionary<uint, HotfixRecord> hotfixes,
+        ConcurrentDictionary<uint, FrozenDictionary<string, HotfixRecord>> localized)
+    {
+        foreach (var (hotfixId, record) in hotfixes)
+        {
+            if (localized.TryGetValue(hotfixId, out var byLocale))
+            {
+                // One value for every locale's text: SMSG_AVAILABLE_HOTFIXES carries the enUS
+                // record's, and the client of any locale must find it equal to what it was sent.
+                uint uniqueId = ContentUniqueId(byLocale);
+                foreach (var (_, text) in byLocale)
+                    text.UniqueId = uniqueId;
+                record.UniqueId = uniqueId;
+            }
+            else
+            {
+                record.UniqueId = ContentUniqueId(record);
+            }
+        }
+    }
+
+    // 32-bit FNV-1a: the same value in every process, unlike string.GetHashCode or HashCode.
+    private const uint FnvOffsetBasis = 2_166_136_261;
+    private const uint FnvPrime = 16_777_619;
+
+    /// <summary>A unique id from a record's table, record id, status and content.</summary>
+    internal static uint ContentUniqueId(HotfixRecord record)
+        => NonZero(HashRecord(FnvOffsetBasis, record));
+
+    /// <summary>A unique id from every locale's version of a record, in locale order.</summary>
+    internal static uint ContentUniqueId(FrozenDictionary<string, HotfixRecord> byLocale)
+    {
+        uint hash = FnvOffsetBasis;
+        foreach (string locale in byLocale.Keys.Order(StringComparer.Ordinal))
+        {
+            foreach (char c in locale)
+                hash = Fnv(hash, (byte)c);
+            hash = HashRecord(hash, byLocale[locale]);
+        }
+        return NonZero(hash);
+    }
+
+    private static uint HashRecord(uint hash, HotfixRecord record)
+    {
+        hash = Fnv(hash, (uint)record.TableHash);
+        hash = Fnv(hash, record.RecordId);
+        hash = Fnv(hash, (byte)record.Status);
+        ReadOnlySpan<byte> content = record.HotfixContent.GetDataSpan();
+        hash = Fnv(hash, (uint)content.Length);
+        foreach (byte b in content)
+            hash = Fnv(hash, b);
+        return hash;
+    }
+
+    private static uint Fnv(uint hash, byte value) => (hash ^ value) * FnvPrime;
+
+    private static uint Fnv(uint hash, uint value)
+    {
+        for (int shift = 0; shift < 32; shift += 8)
+            hash = Fnv(hash, (byte)(value >> shift));
+        return hash;
+    }
+
+    private static uint NonZero(uint hash) => hash == 0 ? 1 : hash;
+
+    // Hotfixes of the client's own text, by locale; Hotfixes holds the enUS one of each.
+    public static ConcurrentDictionary<uint, FrozenDictionary<string, HotfixRecord>> LocalizedHotfixes = [];
+
+    /// <summary>The record to send a client of this locale: its own text where there is one.</summary>
+    internal static HotfixRecord HotfixForLocale(HotfixRecord record, string? locale)
+        => locale != null && LocalizedHotfixes.TryGetValue(record.HotfixId, out var byLocale)
+            && byLocale.TryGetValue(locale, out var localized) ? localized : record;
     // ConcurrentDictionary so LoadHotfixes can run its sub-loaders in parallel — each
     // sub-loader writes to a disjoint HotfixId key range (per the HotfixXxxBegin constants
     // above), so there's no actual contention on writes; we just need a thread-safe Add.
@@ -2338,7 +2612,7 @@ public static partial class GameData
     public static ConcurrentDictionary<uint, HotfixRecord> Hotfixes = [];
     public static void LoadHotfixes()
     {
-        // ChrCustomizationChoice / ChrCustomizationOption / V3_4_3ItemEffectLookup CSVs
+        // ChrCustomizationChoice / ChrCustomizationOption / ItemEffectRecordIds CSVs
         // only exist for V3_4_3 (WotLK Classic, expansion=3). The DB2 tables don't exist
         // in TBC / Vanilla hotfix data, and the V3_4_3 client is the only modern build
         // that consults them for character-enum rendering. Skip those for older
@@ -2355,11 +2629,13 @@ public static partial class GameData
             LoadSpellAuraOptionsHotfixes,
             LoadSpellMiscHotfixes,
             LoadSpellEffectHotfixes,
-            LoadSpellXSpellVisualHotfixes,
+            LoadSpellVisuals,
             LoadSpellVisualMissileFlags,
             LoadItemSparseHotfixes,
             LoadItemHotfixes,
-            LoadItemEffectHotfixes,
+            LoadItemExtendedCostHotfixes,
+            LoadCurrencyTypesHotfixes,
+            LoadGlobalStringsHotfixes,
             LoadItemDisplayInfoHotfixes,
             LoadCreatureDisplayInfoHotfixes,
             LoadCreatureDisplayInfoExtraHotfixes,
@@ -2369,12 +2645,15 @@ public static partial class GameData
         {
             jobs.Add(LoadChrCustomizationChoiceHotfixes);
             jobs.Add(LoadChrCustomizationOptionHotfixes);
-            jobs.Add(LoadV3_4_3ItemEffectLookup);
+            jobs.Add(LoadItemEffectRecordIds);
         }
         Parallel.Invoke(jobs.ToArray());
 
+        AssignContentUniqueIds(Hotfixes, LocalizedHotfixes);
+
         // 把上一次运行期间算出来的热修读回内存（见 HotfixRuntimeCache）。
-        // 必须排在所有 CSV 载入之后：CSV 里的记录按行号占着各自的 HotfixId，重建的排在它们后面。
+        // 必须排在两件之后：所有 CSV 载入完（CSV 记录占住各自的 push id），以及
+        // AssignContentUniqueIds（运行期记录按上游约定保留 push id，不参与内容哈希）。
         HotfixRuntimeCache.Init(ModernVersion.ExpansionVersion);
         HotfixRuntimeCache.RestoreIntoHotfixes((recordId, table, content, removed) =>
         {
@@ -2445,31 +2724,58 @@ public static partial class GameData
                 // preceded it, so shipping a different subset silently re-keyed every
                 // record and defeated the diff. The AreaTrigger id space (max ~10546) fits
                 // inside this table's 100k window.
-                HotfixId = HotfixAreaTriggerBegin + at.Id
+                HotfixId = HotfixAreaTriggerBegin + at.Id + (AreaTriggerHasWideFields ? AreaTriggerWideFieldsIdShift : 0)
             };
             record.UniqueId = record.HotfixId;
             record.RecordId = at.Id;
             record.Status = HotfixStatus.Valid;
-            record.HotfixContent.WriteCString(at.Message);
-            record.HotfixContent.WriteFloat(at.PositionX);
-            record.HotfixContent.WriteFloat(at.PositionY);
-            record.HotfixContent.WriteFloat(at.PositionZ);
-            record.HotfixContent.WriteUInt32(at.Id);
-            record.HotfixContent.WriteUInt16(at.MapId);
-            record.HotfixContent.WriteUInt8(at.PhaseUseFlags);
-            record.HotfixContent.WriteUInt16(at.PhaseId);
-            record.HotfixContent.WriteUInt16(at.PhaseGroupId);
-            record.HotfixContent.WriteFloat(at.Radius);
-            record.HotfixContent.WriteFloat(at.BoxLength);
-            record.HotfixContent.WriteFloat(at.BoxWidth);
-            record.HotfixContent.WriteFloat(at.BoxHeight);
-            record.HotfixContent.WriteFloat(at.BoxYaw);
-            record.HotfixContent.WriteUInt8(at.ShapeType);
-            record.HotfixContent.WriteUInt16(at.ShapeId);
-            record.HotfixContent.WriteUInt16(at.ActionSetId);
-            record.HotfixContent.WriteUInt8(at.Flags);
+            WriteAreaTriggerRecord(record.HotfixContent, at, AreaTriggerHasWideFields);
             Hotfixes[record.HotfixId] = record;
         }
+    }
+
+    /// <summary>
+    /// The client's AreaTrigger record changed shape: layout B4ACA6C2, which Cataclysm Classic
+    /// has from its first build and the Wrath line took at 3.4.4, holds PhaseUseFlags and
+    /// AreaTriggerActionSetID as 32 bits where 3.4.3 and the older clients have 8 and 16.
+    /// </summary>
+    /// <remarks>
+    /// A row in the other shape is not refused. The 4.4.2 client stored the 3.4.3 one as valid and
+    /// read its radius and box from the wrong place, so none of the added triggers ever fired: no
+    /// way into the Dark Portal from the Blasted Lands, and no flag capture in Warsong Gulch.
+    /// </remarks>
+    public static bool AreaTriggerHasWideFields => ModernVersion.AddedInVersion(3, 4, 4);
+
+    // A client that was sent these rows in the wrong shape keeps them under their push ids and
+    // would not ask again. The rows in the right shape go out under ids it has not seen.
+    private const uint AreaTriggerWideFieldsIdShift = 20_000;
+
+    public static void WriteAreaTriggerRecord(ByteBuffer content, AreaTrigger at, bool wideFields)
+    {
+        content.WriteCString(at.Message);
+        content.WriteFloat(at.PositionX);
+        content.WriteFloat(at.PositionY);
+        content.WriteFloat(at.PositionZ);
+        content.WriteUInt32(at.Id);
+        content.WriteUInt16(at.MapId);
+        if (wideFields)
+            content.WriteUInt32(at.PhaseUseFlags);
+        else
+            content.WriteUInt8(at.PhaseUseFlags);
+        content.WriteUInt16(at.PhaseId);
+        content.WriteUInt16(at.PhaseGroupId);
+        content.WriteFloat(at.Radius);
+        content.WriteFloat(at.BoxLength);
+        content.WriteFloat(at.BoxWidth);
+        content.WriteFloat(at.BoxHeight);
+        content.WriteFloat(at.BoxYaw);
+        content.WriteUInt8(at.ShapeType);
+        content.WriteUInt16(at.ShapeId);
+        if (wideFields)
+            content.WriteUInt32(at.ActionSetId);
+        else
+            content.WriteUInt16(at.ActionSetId);
+        content.WriteUInt8(at.Flags);
     }
     public static void LoadSkillLineHotfixes()
     {
@@ -2968,21 +3274,77 @@ public static partial class GameData
             Hotfixes[record.HotfixId] = record;
         }
     }
-    public static void LoadSpellXSpellVisualHotfixes()
+    /// <summary>
+    /// Loads the spell visual stores from both of their files, and the SpellXSpellVisual hotfix
+    /// records where the client is told about them.
+    /// </summary>
+    /// <remarks>
+    /// The only writer of <see cref="SpellVisuals"/>. The SpellVisuals CSV used to be a job of its
+    /// own in <see cref="LoadEverything"/>, running beside this one, and both assigned the field:
+    /// whichever finished last won. Where the two files differ (1.14) that lost either the hotfix
+    /// rows or every row of the base file. A job here, not there, because it writes
+    /// <see cref="Hotfixes"/>.
+    /// </remarks>
+    public static void LoadSpellVisuals()
     {
-        var path = Path.Combine("CSV", "Hotfix", $"SpellXSpellVisual{ModernVersion.ExpansionVersion}.csv");
+        // 3.4.3 and later never advertise SpellXSpellVisual, so its records are unreachable there:
+        // the only readers are the advertised index and CMSG_HOTFIX_REQUEST, which asks for
+        // advertised ids. The two lookups are still needed on every build (#187).
+        var table = ReadSpellVisuals(
+            Path.Combine("CSV", $"SpellVisuals{ModernVersion.ExpansionVersion}.csv"),
+            Path.Combine("CSV", "Hotfix", $"SpellXSpellVisual{ModernVersion.ExpansionVersion}.csv"),
+            buildHotfixRecords: AdvertisedHotfixTables.IsAdvertised(DB2Hash.SpellXSpellVisual, ModernVersion.Build));
 
-        if (!File.Exists(path))
+        foreach (var record in table.HotfixRecords)
+            Hotfixes[record.HotfixId] = record;
+
+        SpellVisuals = table.SpellVisuals;
+        SpellXSpellVisualToSpellVisual = table.SpellXSpellVisualToSpellVisual;
+    }
+
+    /// <summary>
+    /// The SpellVisuals CSV with the SpellXSpellVisual hotfix CSV laid over it, in that order.
+    /// Either file may be missing.
+    /// </summary>
+    internal static SpellXSpellVisualTable ReadSpellVisuals(string spellVisualsPath, string hotfixPath, bool buildHotfixRecords)
+    {
+        var spellVisuals = ParseSpellVisuals(spellVisualsPath);
+
+        if (!File.Exists(hotfixPath))
         {
             // Not shipped for this build: either the client's own DB2 already carries these
             // rows, or the table has no overrides for this expansion. Nothing to load.
             // See scripts/compare-hotfix-csv.py.
-            return;
+            return new SpellXSpellVisualTable(spellVisuals, FrozenDictionary<uint, uint>.Empty, []);
         }
 
+        return ParseSpellXSpellVisual(hotfixPath, spellVisuals, buildHotfixRecords);
+    }
+
+    /// <summary>What the spell visual files load into; see <see cref="ReadSpellVisuals"/>.</summary>
+    internal sealed record SpellXSpellVisualTable(
+        FrozenDictionary<uint, uint> SpellVisuals,
+        FrozenDictionary<uint, uint> SpellXSpellVisualToSpellVisual,
+        List<HotfixRecord> HotfixRecords);
+
+    /// <summary>
+    /// Reads one SpellXSpellVisual CSV. Split from <see cref="LoadSpellVisuals"/> so a
+    /// test can read any expansion's file without the process being built for it, and without
+    /// touching the global stores.
+    /// </summary>
+    /// <param name="spellVisuals">The spell → SpellXSpellVisual map loaded so far; rows here override it.</param>
+    /// <param name="buildHotfixRecords">
+    /// When false only the two lookups are built: the record columns are not parsed and no
+    /// <see cref="HotfixRecord"/> is allocated. Hotfix ids are numbered by row either way.
+    /// </param>
+    internal static SpellXSpellVisualTable ParseSpellXSpellVisual(
+        string path, FrozenDictionary<uint, uint> spellVisuals, bool buildHotfixRecords)
+    {
         using var reader = Sep.Reader(o => o with { HasHeader = true, Unescape = false }).FromFile(path);
-        var dict = new Dictionary<uint, uint>(SpellVisuals);
-        var sxsvToVisual = new Dictionary<uint, uint>(EstimateRowCount(path, 20));
+        int estimatedRows = EstimateRowCount(path, 20);
+        var dict = new Dictionary<uint, uint>(spellVisuals);
+        var sxsvToVisual = new Dictionary<uint, uint>(estimatedRows);
+        var records = buildHotfixRecords ? new List<HotfixRecord>(estimatedRows) : [];
 
         uint counter = 0;
         foreach (var row in reader)
@@ -2990,9 +3352,15 @@ public static partial class GameData
             counter++;
 
             uint id = uint.Parse(row[0].Span);
-            byte difficultyId = byte.Parse(row[1].Span);
             uint spellVisualId = uint.Parse(row[2].Span);
+            uint spellId = uint.Parse(row[12].Span);
             sxsvToVisual[id] = spellVisualId;
+            dict[spellId] = id;
+
+            if (!buildHotfixRecords)
+                continue;
+
+            byte difficultyId = byte.Parse(row[1].Span);
             float probability = float.Parse(row[3].Span);
             byte flags = byte.Parse(row[4].Span);
             byte priority = byte.Parse(row[5].Span);
@@ -3002,12 +3370,6 @@ public static partial class GameData
             uint viewerPlayerConditionId = uint.Parse(row[9].Span);
             ushort casterUnitConditionId = ushort.Parse(row[10].Span);
             uint casterPlayerConditionId = uint.Parse(row[11].Span);
-            uint spellId = uint.Parse(row[12].Span);
-
-            if (dict.ContainsKey(spellId))
-                dict[spellId] = id;
-            else
-                dict.Add(spellId, id);
 
             HotfixRecord record = new HotfixRecord();
             record.TableHash = DB2Hash.SpellXSpellVisual;
@@ -3028,11 +3390,10 @@ public static partial class GameData
             record.HotfixContent.WriteUInt16(casterUnitConditionId);
             record.HotfixContent.WriteUInt32(casterPlayerConditionId);
             record.HotfixContent.WriteUInt32(spellId);
-            Hotfixes[record.HotfixId] = record;
+            records.Add(record);
         }
 
-        SpellVisuals = dict.ToFrozenDictionary();
-        SpellXSpellVisualToSpellVisual = sxsvToVisual.ToFrozenDictionary();
+        return new SpellXSpellVisualTable(dict.ToFrozenDictionary(), sxsvToVisual.ToFrozenDictionary(), records);
     }
 
     public static void LoadSpellVisualMissileFlags()
@@ -4083,10 +4444,13 @@ public static partial class GameData
                     Log.Print(LogType.Storage, $"Got duplicate record for record {oldRecord.RecordId} in {oldRecord.TableHash}");
                 }
 
+                // Written in full before it replaces the old content: another session's client
+                // may be sent this record at the same moment, and must not get it half written.
+                ByteBuffer content = new();
+                writer?.Invoke(content);
                 record = oldRecords.Last();
+                record.HotfixContent = content;
                 record.Status = remove ? HotfixStatus.RecordRemoved : HotfixStatus.Valid;
-                record.HotfixContent = new();
-                writer?.Invoke(record.HotfixContent);
                 Hotfixes[record.HotfixId] = record;
             }
 
@@ -4117,8 +4481,77 @@ public static partial class GameData
         }
     }
 
+    /// <summary>
+    /// Brings the item record stores up to date with what the server said about an item, and
+    /// returns what a client should have been sent for it: every record made for the item so far,
+    /// by this query or an earlier one of any session. Null when the item never needed one.
+    /// </summary>
+    public static ItemRecordDelivery? UpdateItemRecords(ItemTemplate item)
+    {
+        // Held across the generators and the delivery: a session whose query finds the stores up
+        // to date must find the records the query that brought them up to date made (issue #535).
+        using var held = ItemRecordLock.EnterScope();
+
+        List<ItemRecordMessage>? made = null;
+        AddMade(ref made, GenerateItemUpdateIfNeeded(item), withDbReply: false);
+
+        // The V3_4_3 ItemSparse layout has been brought into alignment with
+        // WPP's ItemSparseHandler341 expectations (StartQuestID/ItemRange split,
+        // MinReputation Int32, three new Int32 fields between FactionRelated and
+        // MaxDurability, no trailing MinReputation byte, removed duplicate
+        // StartQuestId UInt16). The HotFixMessage path is safe to send again.
+        AddMade(ref made, GenerateItemSparseUpdateIfNeeded(item), withDbReply: true);
+
+        // Mirror the ItemSparse path: a paired DBReply is needed for the modern client
+        // to actually apply the corrected ItemEffect record in the running session.
+        // Without this, SoM 1.14.1+ renumbered on-use spells (e.g. Diamond Flask) stay
+        // bound to their modern spell id even after the hotfix is sent.
+        for (byte slot = 0; slot < 5; slot++)
+            AddMade(ref made, GenerateItemEffectUpdateIfNeeded(item, slot), withDbReply: true);
+
+        if (ItemCanHaveModel(item))
+        {
+            AddMade(ref made, GenerateItemAppearanceUpdateIfNeeded(item), withDbReply: false);
+            AddMade(ref made, GenerateItemModifiedAppearanceUpdateIfNeeded(item), withDbReply: false);
+        }
+
+        ItemRecordDeliveries.TryGetValue(item.Entry, out var delivery);
+        if (made == null)
+            return delivery;
+
+        // A record made again replaces its earlier message. The new ones go last, in the order
+        // they were made, so an appearance still comes before the modified appearance naming it.
+        var messages = new List<ItemRecordMessage>();
+        if (delivery != null)
+        {
+            foreach (var earlier in delivery.Messages)
+            {
+                bool remade = false;
+                foreach (var now in made)
+                    remade |= now.Records[0].TableHash == earlier.Records[0].TableHash &&
+                              now.Records[0].RecordId == earlier.Records[0].RecordId;
+                if (!remade)
+                    messages.Add(earlier);
+            }
+        }
+        messages.AddRange(made);
+
+        delivery = new ItemRecordDelivery([.. messages]);
+        ItemRecordDeliveries[item.Entry] = delivery;
+        return delivery;
+    }
+
+    private static void AddMade(ref List<ItemRecordMessage>? made, Server.Packets.HotFixMessage? reply, bool withDbReply)
+    {
+        if (reply != null && reply.Hotfixes.Count != 0)
+            (made ??= []).Add(new ItemRecordMessage([.. reply.Hotfixes], withDbReply));
+    }
+
     public static Server.Packets.HotFixMessage? GenerateItemUpdateIfNeeded(ItemTemplate item)
     {
+        // The check, the record and its hotfix id are one step for every session (issue #355).
+        using var held = ItemRecordLock.EnterScope();
+
         // Skip proactive Item hotfix when our DisplayID -> FileDataID lookup fails.
         // The hotfix would set IconFileDataID=0 and OVERRIDE the client's baked-in
         // (correct) value — observed for item 38607 (Battle-worn Sword): TC's
@@ -4280,6 +4713,8 @@ public static partial class GameData
 
     public static Server.Packets.HotFixMessage? GenerateItemSparseUpdateIfNeeded(ItemTemplate item)
     {
+        using var held = ItemRecordLock.EnterScope();
+
         // Same skip heuristic as GenerateItemUpdateIfNeeded: if the V3_4_3 client has no
         // DisplayID -> FileDataID mapping for this item, it likely has no baked Item DBC
         // entry either. Sending an ItemSparse hotfix for a missing-from-baked-DBC item
@@ -4429,6 +4864,8 @@ public static partial class GameData
 
     public static Server.Packets.HotFixMessage? GenerateItemEffectUpdateIfNeeded(ItemTemplate item, byte slot)
     {
+        using var held = ItemRecordLock.EnterScope();
+
         // Same skip heuristic as GenerateItemUpdateIfNeeded / GenerateItemSparseUpdateIfNeeded:
         // unknown-to-V3_4_3-client items get NO hotfix updates. Sending an ItemEffect for an
         // item with no baked Item DBC entry is part of the .additem 45805 client-crash chain
@@ -4531,6 +4968,8 @@ public static partial class GameData
 
     public static Server.Packets.HotFixMessage? GenerateItemAppearanceUpdateIfNeeded(ItemTemplate item)
     {
+        using var held = ItemRecordLock.EnterScope();
+
         ItemAppearance? appearance = GetItemAppearanceByDisplayId(item.DisplayID);
         if (appearance != null)
         {
@@ -4563,6 +5002,8 @@ public static partial class GameData
 
     public static Server.Packets.HotFixMessage? GenerateItemModifiedAppearanceUpdateIfNeeded(ItemTemplate item)
     {
+        using var held = ItemRecordLock.EnterScope();
+
         ItemModifiedAppearance? modAppearance = GetItemModifiedAppearanceByItemId(item.Entry);
         if (modAppearance != null)
         {
@@ -4648,7 +5089,7 @@ public static partial class GameData
             Id = (int)item.Entry
         };
         UpdateItemRecord(record, item);
-        ItemRecordsStore.Add((uint)record.Id, record);
+        ItemRecordsStore.TryAdd((uint)record.Id, record);
         Log.Print(LogType.Storage, $"Item #{record.Id} created.");
         return record;
     }
@@ -4701,7 +5142,7 @@ public static partial class GameData
             Id = (int)item.Entry
         };
         UpdateItemSparseRecord(record, item);
-        ItemSparseRecordsStore.Add((uint)record.Id, record);
+        ItemSparseRecordsStore.TryAdd((uint)record.Id, record);
         Log.Print(LogType.Storage, $"ItemSparse #{record.Id} created.");
         return record;
     }
@@ -4809,7 +5250,7 @@ public static partial class GameData
 
     public static ItemEffect AddItemEffectRecord(ItemTemplate item, byte slot)
     {
-        // Prefer the V3_4_3.54261 baked-in DBC RecordID for this (item, slot) when
+        // Prefer the client's baked-in DBC RecordID for this (item, slot) when
         // we have it. Pushing the hotfix at the same RecordID lands it in the slot
         // the client's pre-built ItemEffect-by-ParentItemID index already points at,
         // turning the wire packet into an UPDATE (which the client re-reads) rather
@@ -4819,15 +5260,16 @@ public static partial class GameData
         // 141239 / 142989 should re-route the existing index entry to our row.
         // For items genuinely missing from the baked-in lookup, fall back to
         // HotfixItemBegin+ so we don't collide with anything else.
-        // Gated to V3_4_3_54261: V1_14 / V2_5 have different baked-in DBC RecordIDs;
-        // applying this lookup there would map V3_4_3 IDs onto the wrong client.
+        // The lookup starts from the running client's own table (3.4.3 and later): record ids
+        // are build-specific, and another build's id can name a different row of this client's.
+        // See BuildItemEffectRecordIds for the ids it gives the rest.
         int id;
         if (ModernVersion.IsWotLKClassicOrLater
-            && V3_4_3ItemEffectRecordIdByItemSlot.TryGetValue(((uint)item.Entry, slot), out var bakedRecordId))
+            && ItemEffectRecordIdByItemSlot.TryGetValue(((uint)item.Entry, slot), out var bakedRecordId))
         {
             id = (int)bakedRecordId;
             Log.Print(LogType.Storage,
-                $"AddItemEffect: item={item.Entry} slot={slot} -> using BAKED-IN V3_4_3.54261 RecordID={id}.");
+                $"AddItemEffect: item={item.Entry} slot={slot} -> using BAKED-IN RecordID={id}.");
         }
         else
         {
@@ -4898,7 +5340,8 @@ public static partial class GameData
             Log.Print(LogType.Error, $"ItemModifiedAppearance #{record.Id} create failed for item #{record.ItemID}.");
             return null;
         }
-        ItemModifiedAppearanceStore.Add((uint)record.Id, record);
+        ItemModifiedAppearanceStore.TryAdd((uint)record.Id, record);
+        ItemModifiedAppearanceByItemStore.TryAdd((uint)record.ItemID, record);
         Log.Print(LogType.Storage, $"ItemModifiedAppearance #{record.Id} created for item #{record.ItemID}.");
         return record;
     }
@@ -5130,52 +5573,173 @@ public static partial class GameData
             Hotfixes[record.HotfixId] = record;
         }
     }
-    public static void LoadItemEffectHotfixes()
+    /// <summary>
+    /// The server's vendor prices, where the client's own ItemExtendedCost rows differ. A vendor
+    /// list names a price by its id alone, and Wrath Classic and Cataclysm Classic changed many of
+    /// 3.3.5a's rows (386: 15300 honor on 3.3.5a, 7650 on the 3.4.3 client), so the client showed
+    /// one price and the server charged another. The rows are the server's in the client's layout:
+    /// 3.3.5a's in ItemExtendedCost{3,4}.csv (honor in hundredths for 4.4.2), 4.3.4's in
+    /// ItemExtendedCostCata4.csv (2285, 175 honor at the arena vendors, which the 4.4.2 client
+    /// lacks). Built by scripts/build-item-extended-cost-hotfix.py.
+    /// </summary>
+    public static void LoadItemExtendedCostHotfixes()
     {
-        var path = Path.Combine("CSV", "Hotfix", $"ItemEffect{ModernVersion.ExpansionVersion}.csv");
-
-        if (!File.Exists(path))
+        string? file = LegacyVersion.ExpansionVersion switch
         {
-            // Not shipped for this build: either the client's own DB2 already carries these
-            // rows, or the table has no overrides for this expansion. Nothing to load.
-            // See scripts/compare-hotfix-csv.py.
+            3 => $"ItemExtendedCost{ModernVersion.ExpansionVersion}.csv",
+            4 => $"ItemExtendedCostCata{ModernVersion.ExpansionVersion}.csv",
+            _ => null,
+        };
+        var path = Path.Combine("CSV", "Hotfix", file ?? "");
+        if (file == null || !File.Exists(path))
             return;
-        }
 
         using var reader = Sep.Reader(o => o with { HasHeader = true }).FromFile(path);
-        uint counter = 0;
+        Span<int> values = stackalloc int[ItemExtendedCostColumns];
         foreach (var row in reader)
         {
-            counter++;
-
-            uint id = row[0].Parse<uint>();
-            byte legacySlotIndex = row[1].Parse<byte>();
-            byte triggerType = row[2].Parse<byte>();
-            short charges = row[3].Parse<short>();
-            int coolDownMSec = row[4].Parse<int>();
-            int categoryCoolDownMSec = row[5].Parse<int>();
-            short spellCategoryId = row[6].Parse<short>();
-            int spellId = row[7].Parse<int>();
-            short chrSpecializationId = row[8].Parse<short>();
-            int parentItemId = row[9].Parse<int>();
-
-            HotfixRecord record = new HotfixRecord();
-            record.Status = HotfixStatus.Valid;
-            record.TableHash = DB2Hash.ItemEffect;
-            record.HotfixId = HotfixItemEffectBegin + counter;
-            record.UniqueId = record.HotfixId;
-            record.RecordId = id;
-            record.HotfixContent.WriteUInt8(legacySlotIndex);
-            record.HotfixContent.WriteUInt8(triggerType);
-            record.HotfixContent.WriteInt16(charges);
-            record.HotfixContent.WriteInt32(coolDownMSec);
-            record.HotfixContent.WriteInt32(categoryCoolDownMSec);
-            record.HotfixContent.WriteInt16(spellCategoryId);
-            record.HotfixContent.WriteInt32(spellId);
-            record.HotfixContent.WriteInt16(chrSpecializationId);
-            record.HotfixContent.WriteInt32(parentItemId);
+            for (int i = 0; i < values.Length; i++)
+                values[i] = row[i].Parse<int>();
+            HotfixRecord record = ItemExtendedCostHotfix(values);
             Hotfixes[record.HotfixId] = record;
         }
+    }
+
+    // ID, the rating, bracket, flags, faction, reputation and achievement, then five items, five
+    // item counts, five currencies and five currency counts.
+    internal const int ItemExtendedCostColumns = 27;
+
+    /// <summary>
+    /// One ItemExtendedCost row as the 3.4.3 and 4.4.2 clients read a hotfix of it (TrinityCore
+    /// wotlk_classic / cata_classic ItemExtendedCostLoadInfo), from the columns of
+    /// CSV/Hotfix/ItemExtendedCost*.csv.
+    /// </summary>
+    internal static HotfixRecord ItemExtendedCostHotfix(ReadOnlySpan<int> row)
+    {
+        HotfixRecord record = new HotfixRecord();
+        record.Status = HotfixStatus.Valid;
+        record.TableHash = DB2Hash.ItemExtendedCost;
+        record.RecordId = (uint)row[0];
+        record.HotfixId = HotfixIdForRecord(HotfixItemExtendedCostBegin, record.RecordId, record.TableHash);
+        record.UniqueId = record.HotfixId;
+        record.HotfixContent.WriteUInt16((ushort)row[1]); // RequiredArenaRating
+        record.HotfixContent.WriteInt8((sbyte)row[2]);    // ArenaBracket
+        record.HotfixContent.WriteUInt8((byte)row[3]);    // Flags
+        record.HotfixContent.WriteUInt8((byte)row[4]);    // MinFactionID
+        record.HotfixContent.WriteInt32(row[5]);          // MinReputation
+        record.HotfixContent.WriteUInt8((byte)row[6]);    // RequiredAchievement
+        for (int i = 0; i < 5; i++)
+            record.HotfixContent.WriteInt32(row[7 + i]);            // ItemID
+        for (int i = 0; i < 5; i++)
+            record.HotfixContent.WriteUInt16((ushort)row[12 + i]);  // ItemCount
+        for (int i = 0; i < 5; i++)
+            record.HotfixContent.WriteUInt16((ushort)row[17 + i]);  // CurrencyID
+        for (int i = 0; i < 5; i++)
+            record.HotfixContent.WriteUInt32((uint)row[22 + i]);    // CurrencyCount
+        return record;
+    }
+
+    /// <summary>
+    /// A 4.3.4 server's weekly caps, where the 4.4.2 client's CurrencyTypes rows have none:
+    /// Cataclysm Classic gave Conquest and Valor Points a season's total instead, and the client
+    /// takes a weekly cap from its own row alone (from the server's SMSG_SETUP_CURRENCY only when
+    /// the row has ComputedWeeklyMaximum). The rows are the client's with 4.3.4's caps, in
+    /// CurrencyTypesCata4.csv. Built by scripts/build-currency-types-hotfix.py.
+    /// </summary>
+    public static void LoadCurrencyTypesHotfixes()
+    {
+        var path = Path.Combine("CSV", "Hotfix", $"CurrencyTypesCata{ModernVersion.ExpansionVersion}.csv");
+        if (LegacyVersion.ExpansionVersion != 4 || !File.Exists(path))
+            return;
+
+        using var reader = Sep.Reader(o => o with { HasHeader = true, Unescape = true }).FromFile(path);
+        var columns = new string[CurrencyTypesColumns];
+        foreach (var row in reader)
+        {
+            for (int i = 0; i < columns.Length; i++)
+                columns[i] = row[i].ToString();
+            HotfixRecord record = CurrencyTypesHotfix(columns);
+            Hotfixes[record.HotfixId] = record;
+        }
+    }
+
+    // ID, name, description, category, icon, spell weight and category, the two caps, quality,
+    // faction, award condition, the world state of the cap, one float and the two flag words.
+    internal const int CurrencyTypesColumns = 16;
+
+    /// <summary>
+    /// One CurrencyTypes row as the 4.4.2 client reads a hotfix of it (TrinityCore cata_classic
+    /// CurrencyTypesLoadInfo; the ID is not in the row), from the columns of CurrencyTypesCata4.csv.
+    /// </summary>
+    internal static HotfixRecord CurrencyTypesHotfix(ReadOnlySpan<string> row)
+    {
+        HotfixRecord record = new HotfixRecord();
+        record.Status = HotfixStatus.Valid;
+        record.TableHash = DB2Hash.CurrencyTypes;
+        record.RecordId = uint.Parse(row[0], CultureInfo.InvariantCulture);
+        record.HotfixId = HotfixIdForRecord(HotfixCurrencyTypesBegin, record.RecordId, record.TableHash);
+        record.UniqueId = record.HotfixId;
+        record.HotfixContent.WriteCString(row[1]);                                                // Name
+        record.HotfixContent.WriteCString(row[2]);                                                // Description
+        record.HotfixContent.WriteUInt8(byte.Parse(row[3], CultureInfo.InvariantCulture));       // CategoryID
+        record.HotfixContent.WriteInt32(int.Parse(row[4], CultureInfo.InvariantCulture));        // InventoryIconFileID
+        record.HotfixContent.WriteUInt32(uint.Parse(row[5], CultureInfo.InvariantCulture));      // SpellWeight
+        record.HotfixContent.WriteUInt8(byte.Parse(row[6], CultureInfo.InvariantCulture));       // SpellCategory
+        record.HotfixContent.WriteUInt32(uint.Parse(row[7], CultureInfo.InvariantCulture));      // MaxQty
+        record.HotfixContent.WriteUInt32(uint.Parse(row[8], CultureInfo.InvariantCulture));      // MaxEarnablePerWeek
+        record.HotfixContent.WriteInt8(sbyte.Parse(row[9], CultureInfo.InvariantCulture));       // Quality
+        record.HotfixContent.WriteInt32(int.Parse(row[10], CultureInfo.InvariantCulture));       // FactionID
+        record.HotfixContent.WriteInt32(int.Parse(row[11], CultureInfo.InvariantCulture));       // AwardConditionID
+        record.HotfixContent.WriteInt32(int.Parse(row[12], CultureInfo.InvariantCulture));       // MaxQtyWorldStateID
+        record.HotfixContent.WriteFloat(float.Parse(row[13], CultureInfo.InvariantCulture));     // Unknown1154
+        record.HotfixContent.WriteInt32(int.Parse(row[14], CultureInfo.InvariantCulture));       // Flags
+        record.HotfixContent.WriteInt32(int.Parse(row[15], CultureInfo.InvariantCulture));       // FlagsB
+        return record;
+    }
+
+    /// <summary>
+    /// The honor chat lines of a 4.4.2 client in front of a server older than 4.3.4. Below
+    /// Cataclysm's expansion level the client passes an honor gain to its strings as a whole
+    /// number (rva 1e15220, and 1e15760 at the first expansion level), and its strings read a
+    /// "%.2f", so every line said 0.00 honor.
+    /// GlobalStrings4.csv has those strings in each of the client's locales with "%d" instead.
+    /// Built by scripts/build-global-strings-hotfix.py.
+    /// </summary>
+    public static void LoadGlobalStringsHotfixes()
+    {
+        var path = Path.Combine("CSV", "Hotfix", $"GlobalStrings{ModernVersion.ExpansionVersion}.csv");
+        if (LegacyVersion.ExpansionVersion >= 4 || !File.Exists(path))
+            return;
+
+        using var reader = Sep.Reader(o => o with { HasHeader = true, Unescape = true }).FromFile(path);
+        string[] locales = [.. reader.Header.ColNames.Skip(3)];
+        foreach (var row in reader)
+        {
+            uint id = row[0].Parse<uint>();
+            uint hotfixId = HotfixIdForRecord(HotfixGlobalStringsBegin, id, DB2Hash.GlobalStrings);
+            string tag = row[1].ToString();
+            byte flags = row[2].Parse<byte>();
+            var byLocale = new Dictionary<string, HotfixRecord>(locales.Length);
+            for (int i = 0; i < locales.Length; i++)
+                byLocale[locales[i]] = GlobalStringsHotfix(id, tag, row[3 + i].ToString(), flags);
+            Hotfixes[hotfixId] = byLocale["enUS"];
+            LocalizedHotfixes[hotfixId] = byLocale.ToFrozenDictionary();
+        }
+    }
+
+    /// <summary>One GlobalStrings row as the 4.4.2 client reads a hotfix of it (WoWDBDefs; the ID is not in the row).</summary>
+    internal static HotfixRecord GlobalStringsHotfix(uint id, string tag, string text, byte flags)
+    {
+        HotfixRecord record = new HotfixRecord();
+        record.Status = HotfixStatus.Valid;
+        record.TableHash = DB2Hash.GlobalStrings;
+        record.RecordId = id;
+        record.HotfixId = HotfixIdForRecord(HotfixGlobalStringsBegin, id, record.TableHash);
+        record.UniqueId = record.HotfixId;
+        record.HotfixContent.WriteCString(tag);
+        record.HotfixContent.WriteCString(text);
+        record.HotfixContent.WriteUInt8(flags);
+        return record;
     }
 
     public static void LoadItemDisplayInfoHotfixes()
@@ -5528,15 +6092,6 @@ public static partial class GameData
         public int Category;
         public int RecoveryTime;
         public int CategoryRecoveryTime;
-    }
-    public sealed class ItemDisplayData
-    {
-        public int Id;
-        public int IconFileDataId;
-        public int ModelResourcesId_1;
-        public int ModelResourcesId_2;
-        public int ModelMaterialResourcesId_1;
-        public int ModelMaterialResourcesId_2;
     }
     public sealed class Battleground
     {

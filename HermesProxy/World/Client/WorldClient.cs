@@ -548,8 +548,7 @@ public partial class WorldClient
                 // limping on would keep every later packet blocked behind the same lock.
                 Log.PrintNet(LogType.Error, LogNetDir.P2S,
                     "Send to the legacy server timed out; closing the connection");
-                if (_isSuccessful == null)
-                    _isSuccessful = false;
+                _handshake.TryRefuse();
                 CloseClientSocket();
             }
             catch (Exception ex)

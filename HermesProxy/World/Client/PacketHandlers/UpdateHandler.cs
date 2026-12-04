@@ -2900,6 +2900,12 @@ public partial class WorldClient
                 var heightScale = Math.Max(scale, regularNativeDisplaySize); // you HitBox cannot be smaller than displaySize in legacy clients
                 var scaledHeight = heightScale * calculatedBaseHeight;
 
+                // 牛头人（displayId 59 男 / 60 女）下发的碰撞柱比门楣还高，实测卡在门框上进不去。
+                // 只给这两个 display id 压 20%，其余单位（人形种族 CSV 值都是 1，高度本来就在
+                // 2 码上下）保持原样不动。要再调就改这一个系数。
+                if (nativeDisplayId is 59 or 60)
+                    scaledHeight *= 0.8f;
+
                 var displayScale = regularNativeDisplaySize * scale;
 
                 if (ModernVersion.IsWotLKClassicOrLater && guid != Session.GameState.CurrentPlayerGuid)

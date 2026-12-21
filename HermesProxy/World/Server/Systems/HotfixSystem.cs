@@ -111,6 +111,18 @@ public static class HotfixSystem
                     continue;
                 }
             }
+            else if (query.TableHash == DB2Hash.ItemEffect)
+            {
+                // Custom items copied from a baked one carry the same spell but a new entry, so
+                // the client has no ParentItemID index row for them. Answer a direct DB2 lookup
+                // from what the proxy learned off SMSG_ITEM_QUERY_SINGLE_RESPONSE instead of
+                // leaving the client with an Invalid reply (no "Use:" line, item unusable).
+                if (GameData.ItemEffectStore.TryGetValue(id, out var effect))
+                {
+                    reply.Status = HotfixStatus.Valid;
+                    GameData.WriteItemEffectHotfix(effect, reply.Data);
+                }
+            }
 
             ctx.SendPacket(reply);
         }

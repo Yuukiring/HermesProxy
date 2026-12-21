@@ -748,6 +748,10 @@ public static partial class GameData
         long startTime = Stopwatch.GetTimestamp();
         GameDataLogMessages.LoadingDataFiles(_melStorage, _sourceFile, _netDirNone);
 
+        // ItemEffectStore 是普通 Dictionary，LoadHotfixes 会在恢复运行期 ItemEffect 热修时
+        // 往里补自定义记录。若它和 LoadItemEffect 同在下面的 Parallel.Invoke 里，两者会并发写
+        // 同一个字典。所以先把 CSV 的 baked 记录读好，再让并行的 LoadHotfixes 独占写入。
+        LoadItemEffect();
         Parallel.Invoke(
             LoadBuildAuthSeeds,
             LoadBroadcastTexts,
@@ -756,7 +760,6 @@ public static partial class GameData
             LoadItemSparseRecords,
             LoadItemAppearance,
             LoadItemModifiedAppearance,
-            LoadItemEffect,
             LoadItemSpellsData,
             LoadItemDisplayIdToFileDataId,
             LoadAreaTriggerRemap,
@@ -1218,6 +1221,25 @@ public static partial class GameData
             effect.ParentItemID = int.Parse(row[9].Span);
             ItemEffectStore.Add((uint)effect.Id, effect);
         }
+    }
+
+    // WriteItemEffectHotfix 的逆操作：把 HotfixRuntimeCache 恢复到热修表的 ItemEffect 行
+    // 还原成游戏数据，补回 ItemEffectStore。见 LoadHotfixes 里恢复回调的注释。
+    private static ItemEffect ParseItemEffectHotfix(uint recordId, byte[] content)
+    {
+        using var buffer = new ByteBuffer(content);
+        ItemEffect effect = new ItemEffect();
+        effect.Id = (int)recordId;
+        effect.LegacySlotIndex = buffer.ReadUInt8();
+        effect.TriggerType = buffer.ReadInt8();
+        effect.Charges = buffer.ReadInt16();
+        effect.CoolDownMSec = buffer.ReadInt32();
+        effect.CategoryCoolDownMSec = buffer.ReadInt32();
+        effect.SpellCategoryID = buffer.ReadUInt16();
+        effect.SpellID = buffer.ReadInt32();
+        effect.ChrSpecializationID = buffer.ReadUInt16();
+        effect.ParentItemID = buffer.ReadInt32();
+        return effect;
     }
 
     public static void LoadItemSpellsData()
@@ -2669,6 +2691,13 @@ public static partial class GameData
             restored.UniqueId = restored.HotfixId;
             restored.HotfixContent = new ByteBuffer(content);
             Hotfixes[restored.HotfixId] = restored;
+
+            // 上次运行从 item query 学到的自定义 ItemEffect 不在 CSV 里。只恢复热修、不恢复
+            // ItemEffectStore 的话，下次 AddItemEffectRecord 会从 HotfixItemBegin 重新分配同一个
+            // RecordID，可能把这条记录改写给另一个自定义物品。还原回 Store，GetItemEffectByItemId
+            // 才能命中并走更新路径，RecordID 也就稳定了。
+            if (table == DB2Hash.ItemEffect && content.Length >= 24)
+                ItemEffectStore[recordId] = ParseItemEffectHotfix(recordId, content);
         });
     }
 
@@ -4957,6 +4986,9 @@ public static partial class GameData
         {
             // there is a spell so add new record
             //Log.Print(LogType.Storage, $"ItemEffect for item #{item.Entry} slot #{slot} needs to be created.");
+            Log.Print(LogType.Storage,
+                $"[ItemEffectAuto] item #{item.Entry} slot #{slot}: learned spell #{item.TriggeredSpellIds[slot]} " +
+                $"from legacy item query; creating hotfix record.");
             effect = AddItemEffectRecord(item, slot);
             if (effect == null)
                 return null;
